@@ -1320,7 +1320,7 @@ class MainActivity : AppCompatActivity() {
     // (ML Corner Brackets, Center-Pull Sightline, Calipers, Compass Tape,
     //  Dual-Axis Artificial Horizon / Top Bubble Level, Stillness & 3s Arc)
     // =========================================================================
-    private enum class BoxVisualState { SEARCHING, ADJUST, LOCKED }
+    enum class BoxVisualState { SEARCHING, ADJUST, LOCKED }
 
     inner class CaptureHudOverlayView(context: Context) : View(context) {
 
