@@ -84,6 +84,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var valScale: TextView
     private lateinit var torchToggleBtn: TextView
     private lateinit var mlToggleBtn: TextView
+    private lateinit var modeToggleBtn: TextView
     private lateinit var resetSessionBtn: TextView
 
     private lateinit var distIndicator: TextView
@@ -106,7 +107,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullPreviewLabel: TextView
     private lateinit var closePreviewBtn: Button
 
-    private val debugLog = StringBuilder("App Initialized (CameraX + Camera2 Focus Guard + Dual-Axis ML + IMU)\n")
+    private val debugLog = StringBuilder("App Initialized (CameraX + Stationary 2D Surface-Slide Tracker + Hand-Clear Snap)\n")
     private var toneGen: ToneGenerator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var ioExecutor: ExecutorService
@@ -122,6 +123,11 @@ class MainActivity : AppCompatActivity() {
     private var isCameraReady = false
     private var isTorchEnabled = false
     private var isMlGatingEnabled = true
+    private var isStationaryMode = true // Default ON: stationary phone + rotate asset
+
+    // Cached PreviewView dimensions (updated on UI thread, read safely on mlExecutor)
+    @Volatile private var cachedViewW = 0f
+    @Volatile private var cachedViewH = 0f
 
     // Live Camera2 hardware optical focus telemetry (diopters = 1 / meters)
     @Volatile private var lensMinFocusDiopters = 0f
@@ -170,16 +176,13 @@ class MainActivity : AppCompatActivity() {
                 Sensor.TYPE_GAME_ROTATION_VECTOR, Sensor.TYPE_ROTATION_VECTOR -> {
                     SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
 
-                    // Rear camera look vector (-Z device) in World ENU = (-R[2], -R[5], -R[8])
                     val lookX = -rotMatrix[2]
                     val lookY = -rotMatrix[5]
                     val lookZ = -rotMatrix[8]
 
-                    // Device top edge (+Y device) in World ENU = (R[1], R[4], R[7])
                     val topX = rotMatrix[1]
                     val topY = rotMatrix[4]
 
-                    // World Up (0,0,1) expressed in device screen coords: (R[6], R[7])
                     val upScreenX = rotMatrix[6]
                     val upScreenY = rotMatrix[7]
 
@@ -239,6 +242,54 @@ class MainActivity : AppCompatActivity() {
     private var hasLockedReferenceScale = false
 
     // =========================================================
+    // 2D SURFACE-SLIDE TRACKER & HAND-CLEAR MOTION ENGINE
+    // (Operates on CameraX YUV_420_888 luma plane for ALL shapes)
+    // =========================================================
+    private val trackerLock = Any()
+    private val lumaW = 120
+    private val lumaH = 160
+    private val patchRad = 5 // 11x11 ZNCC patches
+    private val patchSize = (patchRad * 2 + 1) * (patchRad * 2 + 1)
+
+    private var currLuma = ByteArray(lumaW * lumaH)
+    private var prevLuma = ByteArray(lumaW * lumaH)
+    private var refSnapLuma = ByteArray(lumaW * lumaH)
+    private var hasPrevLuma = false
+    private var hasRefSnapLuma = false
+
+    private data class TrackedPatch(
+        var lx: Float,
+        var ly: Float,
+        val initLx: Float,
+        val initLy: Float,
+        val template: FloatArray,
+        var normDenom: Float,
+        var confidence: Float,
+        var alive: Boolean = true
+    )
+
+    private val activePatches = mutableListOf<TrackedPatch>()
+    private var pendingSeedLabel: String? = null
+    private var pendingArmTurnGate = false
+
+    // Shared tracker & hand-clear state (guarded by trackerLock)
+    private var tMarkerLabel = "FRONT ✓"
+    private var tTrackState = SurfaceTrackState.INACTIVE
+    private var tMarkerScreenX = 0f
+    private var tMarkerScreenY = 0f
+    private var tMarkerOriginScreenX = 0f
+    private var tMarkerOriginScreenY = 0f
+    private var tSlideProgress = 0f
+    private var tMaxSlideProgress = 0f
+    private var tAwaitingTurn = false
+    private var tTurnDetected = false
+    private var tTurnMotionFrames = 0
+    private var tLastRoiMotionMs = 0L
+    private var tIsHandActive = false
+    private val tSharedBox = RectF()
+    private var tHasSharedBox = false
+
+    // =========================================================
     // CAPTURE SESSION & 3-SECOND ANTI-BLUR COUNTDOWN STATE
     // =========================================================
     private var isSessionLocked = false
@@ -248,6 +299,7 @@ class MainActivity : AppCompatActivity() {
     private var isBatchUploading = false
 
     private val captureHoldDurationMs = 3000L
+    private val handClearSettleMs = 700L
     private var alignStartTime: Long? = null
     private var lastCountdownBeepSec = 0
     private var lastHudCountdownSec = 0
@@ -349,13 +401,13 @@ class MainActivity : AppCompatActivity() {
             toneGen = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
         } catch (_: Exception) {}
 
-        // Attach 60 FPS custom HUD overlay directly above PreviewView
         hudOverlay = CaptureHudOverlayView(this)
         rootLayout.addView(hudOverlay, 1)
 
         setupTelemetryButtons()
         buildThumbnailStrip()
         initSensors()
+        updateStartButtonLabel()
 
         actionButton.setOnClickListener {
             if (!isSessionLocked) {
@@ -455,7 +507,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // SENSOR & CAMERAX + CAMERA2INTEROP + ML KIT PIPELINE INITIALIZATION
+    // SENSOR & CAMERAX + CAMERA2INTEROP + ML KIT + LUMA SURFACE TRACKER INIT
     // =========================================================================
     private fun initSensors() {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -484,7 +536,6 @@ class MainActivity : AppCompatActivity() {
                 val provider = providerFuture.get()
                 cameraProvider = provider
 
-                // Camera2Interop callback: reads real-time optical focus distance & AF lock state
                 val previewBuilder = Preview.Builder()
                 Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(
                     object : CameraCaptureSession.CaptureCallback() {
@@ -519,6 +570,7 @@ class MainActivity : AppCompatActivity() {
 
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                     .build()
 
                 analysis.setAnalyzer(mlExecutor) { imageProxy ->
@@ -530,8 +582,13 @@ class MainActivity : AppCompatActivity() {
                     val rotDeg = imageProxy.imageInfo.rotationDegrees
                     val imgW = if (rotDeg == 90 || rotDeg == 270) imageProxy.height.toFloat() else imageProxy.width.toFloat()
                     val imgH = if (rotDeg == 90 || rotDeg == 270) imageProxy.width.toFloat() else imageProxy.height.toFloat()
-                    val inputImage = InputImage.fromMediaImage(mediaImage, rotDeg)
 
+                    // Run 2D Surface-Slide Tracker + Hand-Clear Motion Engine directly on Y-plane (< 1ms)
+                    if (isStationaryMode && imageProxy.format == ImageFormat.YUV_420_888) {
+                        processLumaSurfaceAndMotion(imageProxy, rotDeg, imgW, imgH)
+                    }
+
+                    val inputImage = InputImage.fromMediaImage(mediaImage, rotDeg)
                     detector.process(inputImage)
                         .addOnSuccessListener(mainExecutor) { objects ->
                             onMlObjectsDetected(objects, imgW, imgH)
@@ -552,7 +609,6 @@ class MainActivity : AppCompatActivity() {
                 boundCamera = cam
                 isCameraReady = true
 
-                // Query hardware minimum focus distance (diopters) & calibration status
                 val c2Info = Camera2CameraInfo.from(cam.cameraInfo)
                 val minFocusD = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
                 val calib = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION)
@@ -562,7 +618,7 @@ class MainActivity : AppCompatActivity() {
 
                 val minCmStr = if (minFocusD > 0.1f) "${(100f / minFocusD).roundToInt()}cm" else "N/A"
                 logDebug(
-                    "✓ CameraX + Camera2Interop Active | MinFocus: $minCmStr (${String.format(Locale.US, "%.1f", minFocusD)}D, calib=$isLensFocusCalibrated)"
+                    "✓ CameraX + Luma Tracker Active | MinFocus: $minCmStr (${String.format(Locale.US, "%.1f", minFocusD)}D, calib=$isLensFocusCalibrated)"
                 )
             } catch (e: Exception) {
                 Log.e("CameraInit", "Failed to bind CameraX", e)
@@ -572,13 +628,395 @@ class MainActivity : AppCompatActivity() {
         }, mainExecutor)
     }
 
+    // =========================================================================
+    // 2D SURFACE-SLIDE TRACKER (ZNCC) + HAND-CLEAR MOTION DETECTOR
+    // =========================================================================
+    private fun extractUprightLuma(imageProxy: ImageProxy, rotDeg: Int, out: ByteArray) {
+        val yPlane = imageProxy.planes[0]
+        val yBuf = yPlane.buffer.duplicate()
+        val limit = yBuf.limit()
+        val rowStride = yPlane.rowStride
+        val pixStride = yPlane.pixelStride
+        val rawW = imageProxy.width
+        val rawH = imageProxy.height
+        val upW = if (rotDeg == 90 || rotDeg == 270) rawH else rawW
+        val upH = if (rotDeg == 90 || rotDeg == 270) rawW else rawH
+
+        var dst = 0
+        for (ly in 0 until lumaH) {
+            val uy = ((ly + 0.5f) * upH / lumaH).toInt().coerceIn(0, upH - 1)
+            for (lx in 0 until lumaW) {
+                val ux = ((lx + 0.5f) * upW / lumaW).toInt().coerceIn(0, upW - 1)
+                val rx: Int
+                val ry: Int
+                when (rotDeg) {
+                    90 -> {
+                        rx = uy
+                        ry = rawH - 1 - ux
+                    }
+                    180 -> {
+                        rx = rawW - 1 - ux
+                        ry = rawH - 1 - uy
+                    }
+                    270 -> {
+                        rx = rawW - 1 - uy
+                        ry = ux
+                    }
+                    else -> {
+                        rx = ux
+                        ry = uy
+                    }
+                }
+                val idx = (ry * rowStride + rx * pixStride).coerceIn(0, limit - 1)
+                out[dst++] = yBuf.get(idx)
+            }
+        }
+    }
+
+    private fun extractPatchStats(luma: ByteArray, cx: Int, cy: Int, outZeroMean: FloatArray): Pair<Float, Float> {
+        var sum = 0f
+        var k = 0
+        for (dy in -patchRad..patchRad) {
+            val rowOff = (cy + dy) * lumaW
+            for (dx in -patchRad..patchRad) {
+                val v = (luma[rowOff + cx + dx].toInt() and 0xFF).toFloat()
+                outZeroMean[k++] = v
+                sum += v
+            }
+        }
+        val mean = sum / patchSize
+        var sumSq = 0f
+        for (i in 0 until patchSize) {
+            val d = outZeroMean[i] - mean
+            outZeroMean[i] = d
+            sumSq += d * d
+        }
+        val stdDev = sqrt(sumSq / patchSize)
+        val normDenom = sqrt(sumSq)
+        return Pair(stdDev, normDenom)
+    }
+
+    private fun computeZncc(luma: ByteArray, cx: Int, cy: Int, tplZeroMean: FloatArray, tplNorm: Float): Float {
+        if (tplNorm < 1e-3f) return -1f
+        var sum = 0f
+        for (dy in -patchRad..patchRad) {
+            val rowOff = (cy + dy) * lumaW
+            for (dx in -patchRad..patchRad) {
+                sum += (luma[rowOff + cx + dx].toInt() and 0xFF).toFloat()
+            }
+        }
+        val mean = sum / patchSize
+        var dot = 0f
+        var sumSq = 0f
+        var k = 0
+        for (dy in -patchRad..patchRad) {
+            val rowOff = (cy + dy) * lumaW
+            for (dx in -patchRad..patchRad) {
+                val v = (luma[rowOff + cx + dx].toInt() and 0xFF).toFloat() - mean
+                dot += v * tplZeroMean[k++]
+                sumSq += v * v
+            }
+        }
+        val denom = tplNorm * sqrt(sumSq)
+        return if (denom < 1e-3f) -1f else (dot / denom)
+    }
+
+    private fun processLumaSurfaceAndMotion(imageProxy: ImageProxy, rotDeg: Int, imgW: Float, imgH: Float) {
+        val viewW = cachedViewW
+        val viewH = cachedViewH
+        if (viewW <= 0f || viewH <= 0f || imgW <= 0f || imgH <= 0f) return
+
+        val now = System.currentTimeMillis()
+        extractUprightLuma(imageProxy, rotDeg, currLuma)
+
+        val scale = max(viewW / imgW, viewH / imgH)
+        val offsetX = (viewW - imgW * scale) * 0.5f
+        val offsetY = (viewH - imgH * scale) * 0.5f
+
+        fun screenToLumaX(sx: Float): Float = (((sx - offsetX) / scale) / imgW) * lumaW
+        fun screenToLumaY(sy: Float): Float = (((sy - offsetY) / scale) / imgH) * lumaH
+        fun lumaToScreenX(lx: Float): Float = ((lx / lumaW) * imgW) * scale + offsetX
+        fun lumaToScreenY(ly: Float): Float = ((ly / lumaH) * imgH) * scale + offsetY
+
+        synchronized(trackerLock) {
+            // Determine active asset ROI in luma coordinates (falls back to center 46% when ML is off/untracked)
+            val roiL: Float
+            val roiT: Float
+            val roiR: Float
+            val roiB: Float
+            if (tHasSharedBox && tSharedBox.width() > 30f && tSharedBox.height() > 30f) {
+                roiL = screenToLumaX(tSharedBox.left).coerceIn(2f, lumaW - 3f)
+                roiT = screenToLumaY(tSharedBox.top).coerceIn(2f, lumaH - 3f)
+                roiR = screenToLumaX(tSharedBox.right).coerceIn(roiL + 8f, lumaW - 2f)
+                roiB = screenToLumaY(tSharedBox.bottom).coerceIn(roiT + 8f, lumaH - 2f)
+            } else {
+                roiL = lumaW * 0.27f
+                roiR = lumaW * 0.73f
+                roiT = lumaH * 0.27f
+                roiB = lumaH * 0.73f
+            }
+            val roiW = (roiR - roiL).coerceAtLeast(10f)
+            val roiH = (roiB - roiT).coerceAtLeast(10f)
+            val roiCx = (roiL + roiR) * 0.5f
+            val roiCy = (roiT + roiB) * 0.5f
+
+            // 1. Hand-Clear Scene Motion Check (expanded ROI catches fingers reaching in to turn asset)
+            if (hasPrevLuma) {
+                val mL = (roiL - roiW * 0.22f).toInt().coerceIn(0, lumaW - 1)
+                val mR = (roiR + roiW * 0.22f).toInt().coerceIn(mL + 1, lumaW - 1)
+                val mT = (roiT - roiH * 0.16f).toInt().coerceIn(0, lumaH - 1)
+                val mB = (roiB + roiH * 0.10f).toInt().coerceIn(mT + 1, lumaH - 1)
+
+                var diffSum = 0L
+                var changedCount = 0
+                var totalPix = 0
+                var y = mT
+                while (y <= mB) {
+                    val rowOff = y * lumaW
+                    var x = mL
+                    while (x <= mR) {
+                        val a = currLuma[rowOff + x].toInt() and 0xFF
+                        val b = prevLuma[rowOff + x].toInt() and 0xFF
+                        val d = abs(a - b)
+                        diffSum += d
+                        if (d > 16) changedCount++
+                        totalPix++
+                        x += 2
+                    }
+                    y += 2
+                }
+                val meanDiff = if (totalPix > 0) diffSum.toFloat() / totalPix else 0f
+                val changedFrac = if (totalPix > 0) changedCount.toFloat() / totalPix else 0f
+                val handMovingNow = (changedFrac > 0.042f || meanDiff > 6.8f)
+
+                tIsHandActive = handMovingNow
+                if (handMovingNow) {
+                    tLastRoiMotionMs = now
+                    if (tAwaitingTurn) {
+                        tTurnMotionFrames++
+                        if (tTurnMotionFrames >= 4) {
+                            tTurnDetected = true
+                        }
+                    }
+                }
+            }
+
+            // 2. Seed Surface-Slide Patches immediately after a side capture completes
+            val seedLabel = pendingSeedLabel
+            if (seedLabel != null) {
+                pendingSeedLabel = null
+                tMarkerLabel = seedLabel
+                tAwaitingTurn = pendingArmTurnGate
+                pendingArmTurnGate = false
+                tTurnDetected = false
+                tTurnMotionFrames = 0
+                tSlideProgress = 0f
+                tMaxSlideProgress = 0f
+                activePatches.clear()
+
+                System.arraycopy(currLuma, 0, refSnapLuma, 0, currLuma.size)
+                hasRefSnapLuma = true
+
+                // Candidate anchor points across the inner surface of ANY shape (avoiding outer background)
+                val candidates = arrayOf(
+                    Pair(roiCx, roiCy),
+                    Pair(roiCx, roiCy - roiH * 0.16f),
+                    Pair(roiCx, roiCy + roiH * 0.16f),
+                    Pair(roiCx - roiW * 0.13f, roiCy),
+                    Pair(roiCx + roiW * 0.13f, roiCy)
+                )
+
+                val scored = mutableListOf<Pair<Float, TrackedPatch>>()
+                for ((cxF, cyF) in candidates) {
+                    val px = cxF.roundToInt().coerceIn(patchRad + 1, lumaW - patchRad - 2)
+                    val py = cyF.roundToInt().coerceIn(patchRad + 1, lumaH - patchRad - 2)
+                    val tpl = FloatArray(patchSize)
+                    val (stdDev, normDenom) = extractPatchStats(currLuma, px, py, tpl)
+                    if (stdDev >= 9.0f && normDenom > 15f) {
+                        scored.add(
+                            Pair(
+                                stdDev,
+                                TrackedPatch(
+                                    lx = px.toFloat(),
+                                    ly = py.toFloat(),
+                                    initLx = px.toFloat(),
+                                    initLy = py.toFloat(),
+                                    template = tpl,
+                                    normDenom = normDenom,
+                                    confidence = 1f
+                                )
+                            )
+                        )
+                    }
+                }
+
+                scored.sortByDescending { it.first }
+                for (i in 0 until min(3, scored.size)) {
+                    activePatches.add(scored[i].second)
+                }
+
+                tMarkerOriginScreenX = lumaToScreenX(roiCx)
+                tMarkerOriginScreenY = lumaToScreenY(roiCy)
+                tMarkerScreenX = tMarkerOriginScreenX
+                tMarkerScreenY = tMarkerOriginScreenY
+
+                tTrackState = if (activePatches.isEmpty()) {
+                    SurfaceTrackState.SPARSE_TEXTURE
+                } else {
+                    SurfaceTrackState.TRACKING
+                }
+            }
+
+            // 3. Track Surface-Slide Patches Across Rotating Object (Pause update while hand occludes)
+            if (activePatches.isNotEmpty() && !tIsHandActive &&
+                (tTrackState == SurfaceTrackState.TRACKING || tTrackState == SurfaceTrackState.EDGE_REACHED)
+            ) {
+                val searchMinX = (roiL - 4f).roundToInt().coerceIn(patchRad + 1, lumaW - patchRad - 2)
+                val searchMaxX = (roiR + 4f).roundToInt().coerceIn(searchMinX, lumaW - patchRad - 2)
+                val searchMinY = (roiT - 4f).roundToInt().coerceIn(patchRad + 1, lumaH - patchRad - 2)
+                val searchMaxY = (roiB + 4f).roundToInt().coerceIn(searchMinY, lumaH - patchRad - 2)
+
+                var sumW = 0f
+                var sumLx = 0f
+                var sumLy = 0f
+                var aliveCount = 0
+
+                for (p in activePatches) {
+                    if (!p.alive) continue
+                    val pMinX = max(searchMinX, (p.lx - 22f).roundToInt())
+                    val pMaxX = min(searchMaxX, (p.lx + 22f).roundToInt())
+                    val pMinY = max(searchMinY, (p.ly - 10f).roundToInt())
+                    val pMaxY = min(searchMaxY, (p.ly + 10f).roundToInt())
+                    if (pMinX > pMaxX || pMinY > pMaxY) continue
+
+                    // Coarse search (stride 2)
+                    var bestX = p.lx.roundToInt().coerceIn(pMinX, pMaxX)
+                    var bestY = p.ly.roundToInt().coerceIn(pMinY, pMaxY)
+                    var bestScore = -2f
+                    var sy = pMinY
+                    while (sy <= pMaxY) {
+                        var sx = pMinX
+                        while (sx <= pMaxX) {
+                            val sc = computeZncc(currLuma, sx, sy, p.template, p.normDenom)
+                            if (sc > bestScore) {
+                                bestScore = sc
+                                bestX = sx
+                                bestY = sy
+                            }
+                            sx += 2
+                        }
+                        sy += 2
+                    }
+
+                    // Fine search (stride 1 around coarse peak)
+                    val fMinX = max(pMinX, bestX - 2)
+                    val fMaxX = min(pMaxX, bestX + 2)
+                    val fMinY = max(pMinY, bestY - 2)
+                    val fMaxY = min(pMaxY, bestY + 2)
+                    for (fy in fMinY..fMaxY) {
+                        for (fx in fMinX..fMaxX) {
+                            val sc = computeZncc(currLuma, fx, fy, p.template, p.normDenom)
+                            if (sc > bestScore) {
+                                bestScore = sc
+                                bestX = fx
+                                bestY = fy
+                            }
+                        }
+                    }
+
+                    p.confidence = bestScore
+                    if (bestScore >= 0.58f) {
+                        p.lx += 0.55f * (bestX - p.lx)
+                        p.ly += 0.55f * (bestY - p.ly)
+                        val weight = (bestScore - 0.45f).coerceAtLeast(0.1f)
+                        sumW += weight
+                        sumLx += p.lx * weight
+                        sumLy += p.ly * weight
+                        aliveCount++
+                    }
+                }
+
+                if (aliveCount > 0 && sumW > 0f) {
+                    val avgLx = sumLx / sumW
+                    val avgLy = sumLy / sumW
+                    tMarkerScreenX = lumaToScreenX(avgLx)
+                    tMarkerScreenY = lumaToScreenY(avgLy)
+
+                    val halfSpan = (roiW * 0.43f).coerceAtLeast(6f)
+                    val slideFromCenter = abs(avgLx - roiCx) / halfSpan
+                    val slideFromInit = abs(avgLx - (activePatches[0].initLx)) / halfSpan
+                    tSlideProgress = max(slideFromCenter, slideFromInit * 0.9f).coerceIn(0f, 1.2f)
+                    tMaxSlideProgress = max(tMaxSlideProgress, tSlideProgress)
+
+                    if (tSlideProgress >= 0.50f) {
+                        tTurnDetected = true
+                    }
+                    if (tSlideProgress >= 0.72f) {
+                        tTrackState = SurfaceTrackState.EDGE_REACHED
+                    }
+                } else if (tTurnDetected || tMaxSlideProgress >= 0.42f) {
+                    // Captured face rotated past the outer silhouette edge around the object
+                    tTrackState = SurfaceTrackState.ROTATED_OUT_OF_VIEW
+                    tTurnDetected = true
+                }
+            }
+
+            // 4. Sparse-Texture Appearance Backup (if user spun a blank/low-motion object slowly)
+            if (tAwaitingTurn && !tTurnDetected && !tIsHandActive && hasRefSnapLuma &&
+                (now - tLastRoiMotionMs) > 300L
+            ) {
+                val iL = (roiL + roiW * 0.18f).toInt().coerceIn(0, lumaW - 1)
+                val iR = (roiR - roiW * 0.18f).toInt().coerceIn(iL + 1, lumaW - 1)
+                val iT = (roiT + roiH * 0.18f).toInt().coerceIn(0, lumaH - 1)
+                val iB = (roiB - roiH * 0.18f).toInt().coerceIn(iT + 1, lumaH - 1)
+                var diffSum = 0L
+                var n = 0
+                var y = iT
+                while (y <= iB) {
+                    val rowOff = y * lumaW
+                    var x = iL
+                    while (x <= iR) {
+                        diffSum += abs((currLuma[rowOff + x].toInt() and 0xFF) - (refSnapLuma[rowOff + x].toInt() and 0xFF))
+                        n++
+                        x += 2
+                    }
+                    y += 2
+                }
+                if (n > 0 && (diffSum.toFloat() / n) > 16.5f) {
+                    tTurnDetected = true
+                }
+            }
+
+            // Swap luma buffers for next frame (zero allocation)
+            val tmp = prevLuma
+            prevLuma = currLuma
+            currLuma = tmp
+            hasPrevLuma = true
+        }
+    }
+
+    private fun clearSurfaceTracker() {
+        synchronized(trackerLock) {
+            pendingSeedLabel = null
+            pendingArmTurnGate = false
+            activePatches.clear()
+            tTrackState = SurfaceTrackState.INACTIVE
+            tAwaitingTurn = false
+            tTurnDetected = false
+            tTurnMotionFrames = 0
+            tSlideProgress = 0f
+            tMaxSlideProgress = 0f
+            tIsHandActive = false
+            hasRefSnapLuma = false
+        }
+    }
+
     private fun onMlObjectsDetected(objects: List<DetectedObject>?, imgW: Float, imgH: Float) {
         val now = System.currentTimeMillis()
         val viewW = previewView.width.toFloat()
         val viewH = previewView.height.toFloat()
         if (objects.isNullOrEmpty() || viewW <= 0f || viewH <= 0f || imgW <= 0f || imgH <= 0f) return
 
-        // Map upright ImageAnalysis coordinates -> PreviewView (FILL_CENTER) screen pixels
         val scale = max(viewW / imgW, viewH / imgH)
         val offsetX = (viewW - imgW * scale) * 0.5f
         val offsetY = (viewH - imgH * scale) * 0.5f
@@ -620,19 +1058,24 @@ class MainActivity : AppCompatActivity() {
         lastTrackingId = bestTrackId
         lastDetectionMs = now
         hasTrackedObject = true
+
+        synchronized(trackerLock) {
+            tSharedBox.set(smoothBox)
+            tHasSharedBox = true
+        }
     }
 
     // =========================================================================
-    // TOP-RIGHT TELEMETRY CONTROLS: FLASH, ML ASSIST TOGGLE, RE-ZERO
+    // TOP-RIGHT TELEMETRY CONTROLS: FLASH, ML ASSIST, SPIN/ORBIT MODE, RE-ZERO
     // =========================================================================
     private fun setupTelemetryButtons() {
         val density = resources.displayMetrics.density
-        val padH = (9 * density).roundToInt()
-        val padV = (5 * density).roundToInt()
-        val gapPx = (5 * density).roundToInt()
+        val padH = (8 * density).roundToInt()
+        val padV = (4 * density).roundToInt()
+        val gapPx = (4 * density).roundToInt()
 
         torchToggleBtn = TextView(this).apply {
-            textSize = 11f
+            textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setPadding(padH, padV, padH, padV)
@@ -644,7 +1087,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         mlToggleBtn = TextView(this).apply {
-            textSize = 11f
+            textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setPadding(padH, padV, padH, padV)
@@ -663,9 +1106,21 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        modeToggleBtn = TextView(this).apply {
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(padH, padV, padH, padV)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                toggleCaptureMode()
+            }
+        }
+
         resetSessionBtn = TextView(this).apply {
-            text = "↺ RE-ZERO 0°"
-            textSize = 11f
+            text = "↺ RE-ZERO"
+            textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#58A6FF"))
@@ -689,13 +1144,63 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = topPx }
-            telemetryBox.addView(torchToggleBtn, lp((7 * density).roundToInt()))
+            telemetryBox.addView(torchToggleBtn, lp((6 * density).roundToInt()))
             telemetryBox.addView(mlToggleBtn, lp(gapPx))
+            telemetryBox.addView(modeToggleBtn, lp(gapPx))
             telemetryBox.addView(resetSessionBtn, lp(gapPx))
         }
 
         updateTorchButtonUI()
         updateMlButtonUI()
+        updateModeButtonUI()
+    }
+
+    private fun toggleCaptureMode() {
+        isStationaryMode = !isStationaryMode
+        alignStartTime = null
+        lastCountdownBeepSec = 0
+        if (!isStationaryMode) {
+            clearSurfaceTracker()
+        }
+        updateModeButtonUI()
+        updateStartButtonLabel()
+        Toast.makeText(
+            this,
+            if (isStationaryMode) {
+                "Stationary Mode: Phone stays still, rotate asset (IMU yaw override ON)"
+            } else {
+                "Orbit Mode: Walk 90° around the asset using compass tape"
+            },
+            Toast.LENGTH_SHORT
+        ).show()
+        logDebug("✓ Capture Mode -> ${if (isStationaryMode) "STATIONARY (SPIN)" else "ORBIT"}")
+    }
+
+    private fun updateModeButtonUI() {
+        val density = resources.displayMetrics.density
+        val bg = GradientDrawable().apply {
+            cornerRadius = 8f * density
+            if (isStationaryMode) {
+                setColor(Color.parseColor("#1D1838"))
+                setStroke((1.3f * density).roundToInt(), Color.parseColor("#A371F7"))
+            } else {
+                setColor(Color.parseColor("#112233"))
+                setStroke((1.2f * density).roundToInt(), Color.parseColor("#58A6FF"))
+            }
+        }
+        modeToggleBtn.background = bg
+        modeToggleBtn.text = if (isStationaryMode) "🔄 MODE: SPIN" else "🚶 MODE: ORBIT"
+        modeToggleBtn.setTextColor(Color.parseColor(if (isStationaryMode) "#D2A8FF" else "#58A6FF"))
+    }
+
+    private fun updateStartButtonLabel() {
+        if (!isSessionLocked) {
+            actionButton.text = if (isStationaryMode) {
+                "START STATIONARY CAPTURE"
+            } else {
+                "LOCK FRONT (0°) & START"
+            }
+        }
     }
 
     private fun setTorchEnabled(enable: Boolean, showToast: Boolean) {
@@ -761,7 +1266,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // SESSION LOCK (FRONT 0° REFERENCE) & CALIPER CONTROLS
+    // SESSION LOCK & CALIPER CONTROLS
     // =========================================================================
     private fun lockFrontReferenceAndStart() {
         if (!hasImuFix) {
@@ -774,6 +1279,7 @@ class MainActivity : AppCompatActivity() {
         alignStartTime = null
         lastCountdownBeepSec = 0
         lastHudCountdownSec = 0
+        clearSurfaceTracker()
 
         if (hasTrackedObject && previewView.height > 0) {
             targetScaleHeightFrac = (smoothBox.height() / previewView.height.toFloat()).coerceIn(0.20f, 0.74f)
@@ -794,10 +1300,13 @@ class MainActivity : AppCompatActivity() {
         updateChecklistUI()
 
         logDebug(
-            "✓ Front 0° Locked | Heading: ${Math.toDegrees(frontHeadingRad.toDouble()).roundToInt()}° " +
-                "| RefScale: ${(targetScaleHeightFrac * 100).roundToInt()}% (locked=$hasLockedReferenceScale)"
+            "✓ Session Started [${if (isStationaryMode) "SPIN" else "ORBIT"}] | RefScale: ${(targetScaleHeightFrac * 100).roundToInt()}%"
         )
-        Toast.makeText(this, "Front 0° locked — move into green fill zone & hold steady", Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            this,
+            if (isStationaryMode) "Stationary capture active — hold steady for FRONT" else "Front 0° locked — hold steady",
+            Toast.LENGTH_SHORT
+        ).show()
 
         try {
             toneGen?.startTone(ToneGenerator.TONE_PROP_ACK, 130)
@@ -809,9 +1318,9 @@ class MainActivity : AppCompatActivity() {
             reZeroSession()
         } else {
             AlertDialog.Builder(this)
-                .setTitle("Re-Zero Front 0° Angle?")
-                .setMessage("Returns to Front alignment mode so you can re-lock 0° (your captured plates stay saved).")
-                .setPositiveButton("Re-Zero") { _, _ -> reZeroSession() }
+                .setTitle("Reset Capture Alignment?")
+                .setMessage("Returns to initial framing mode (your captured plates stay saved).")
+                .setPositiveButton("Reset") { _, _ -> reZeroSession() }
                 .setNegativeButton("Cancel", null)
                 .show()
         }
@@ -823,14 +1332,14 @@ class MainActivity : AppCompatActivity() {
         alignStartTime = null
         lastCountdownBeepSec = 0
         lastHudCountdownSec = 0
+        clearSurfaceTracker()
 
         actionButton.visibility = View.VISIBLE
-        actionButton.text = "LOCK FRONT (0°) & START"
+        updateStartButtonLabel()
         actionButton.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#238636"))
         resetSessionBtn.visibility = View.GONE
         scaleBar.visibility = View.GONE
         forceSnapBtn.visibility = View.GONE
-        Toast.makeText(this, "Face Front of asset and tap LOCK FRONT (0°)", Toast.LENGTH_SHORT).show()
     }
 
     private fun adjustCaliperHeight(deltaFrac: Float) {
@@ -868,7 +1377,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 60 FPS IMU + DUAL-AXIS CLOSE-UP FILL + CAMERA2 FOCUS-LIMIT ENGINE
+    // 60 FPS IMU + DUAL-AXIS FILL + CAMERA2 FOCUS + 2D SURFACE-SLIDE LOOP
     // =========================================================================
     private fun normalizeAngleRad(rad: Float): Float {
         var a = rad
@@ -891,15 +1400,50 @@ class MainActivity : AppCompatActivity() {
         val w = previewView.width.toFloat()
         val h = previewView.height.toFloat()
         if (w <= 0f || h <= 0f) return
+        cachedViewW = w
+        cachedViewH = h
 
         // Expire stale ML detections after 450ms
         if (hasTrackedObject && (now - lastDetectionMs) > 450L) {
             hasTrackedObject = false
+            synchronized(trackerLock) { tHasSharedBox = false }
         }
 
         val stepIdx = currentStepIdx.coerceAtMost(sequence.lastIndex)
         val step = sequence[stepIdx]
         val isComplete = isSessionLocked && currentStepIdx >= sequence.size
+
+        // Snapshot 2D Surface-Slide Tracker & Hand-Clear State atomically
+        val trackState: SurfaceTrackState
+        val markerLabel: String
+        val markerX: Float
+        val markerY: Float
+        val originX: Float
+        val originY: Float
+        val slideProgress: Float
+        val awaitingTurn: Boolean
+        val turnDetected: Boolean
+        val isHandClear: Boolean
+        val handActiveNow: Boolean
+
+        synchronized(trackerLock) {
+            trackState = tTrackState
+            markerLabel = tMarkerLabel
+            markerX = tMarkerScreenX
+            markerY = tMarkerScreenY
+            originX = tMarkerOriginScreenX
+            originY = tMarkerOriginScreenY
+            slideProgress = tSlideProgress
+            handActiveNow = tIsHandActive
+            isHandClear = !tIsHandActive && (now - tLastRoiMotionMs) >= handClearSettleMs
+
+            // Auto-release the awaiting-turn gate once the asset has been turned AND hands are clear
+            if (tAwaitingTurn && tTurnDetected && isHandClear) {
+                tAwaitingTurn = false
+            }
+            awaitingTurn = tAwaitingTurn
+            turnDetected = tTurnDetected
+        }
 
         // 1. IMU Orientation & Stillness Errors
         val currentOrbitDeg = if (isSessionLocked) {
@@ -909,7 +1453,7 @@ class MainActivity : AppCompatActivity() {
             0f
         }
 
-        val yawErrDeg = if (!isSessionLocked) {
+        val yawErrDeg = if (!isSessionLocked || isStationaryMode) {
             0f
         } else if (step.isTopOverhead) {
             Math.toDegrees(normalizeAngleRad(frontHeadingRad - liveTopHeadingRad).toDouble()).toFloat()
@@ -923,7 +1467,8 @@ class MainActivity : AppCompatActivity() {
         val topTiltTol = if (isHolding) 6.5f else 4.8f
         val gyroTol = if (isHolding) 0.16f else 0.09f
 
-        val isYawOk = !isSessionLocked || abs(yawErrDeg) <= yawTol
+        // Stationary mode overrides compulsory IMU yaw orbit check
+        val isYawOk = !isSessionLocked || isStationaryMode || abs(yawErrDeg) <= yawTol
         val isPitchRollOk = if (step.isTopOverhead && isSessionLocked) {
             liveDownTiltDeg <= topTiltTol
         } else {
@@ -941,7 +1486,6 @@ class MainActivity : AppCompatActivity() {
             af == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN ||
                 af == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
             )
-        // While holding countdown, tolerate brief passive re-scans; block definite unfocused states
         val isAfSharp = !isAfDefiniteFail && (isHolding || !isAfScanning)
 
         val hasOpticalLimit = lensMinFocusDiopters > 0.5f && hasLiveFocusDistance
@@ -950,7 +1494,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             0f
         }
-        // Optical macro stop: stops pushing tiny assets closer once at 84% of physical lens limit
         val isAtOpticalFloor = hasOpticalLimit && focusDiopterRatio >= 0.84f
         val isTooCloseForLens = hasOpticalLimit && (
             (focusDiopterRatio >= 0.95f && !isAfSharp) || focusDiopterRatio >= 0.985f
@@ -995,7 +1538,6 @@ class MainActivity : AppCompatActivity() {
             boxCentered = abs(smoothBox.centerX() - cx) <= centerTolX &&
                 abs(smoothBox.centerY() - cy) <= centerTolY
 
-            // Normalized fill against usable portrait safe-frame (82% width, 68% height)
             val fillW = smoothBox.width() / w
             val fillH = smoothBox.height() / h
             val normW = fillW / 0.82f
@@ -1010,7 +1552,6 @@ class MainActivity : AppCompatActivity() {
                 val highR = if (isHolding) 1.30f else 1.22f
                 val maxSideFillW = if (isHolding) 1.06f else 1.00f
 
-                // Map caliper ratio into the HUD bar (1.0 = exact caliper match = 0.84 on gauge)
                 fillZoneMin = 0.67f
                 fillZoneMax = 1.02f
                 dominantFill = (ratio * 0.84f).coerceIn(0f, 1.35f)
@@ -1043,7 +1584,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } else {
-                // Close-up dynamic dual-axis mode (Pre-lock, Shot 1 FRONT, Shot 5 TOP)
                 val minCloseFill = if (isHolding) 0.60f else 0.68f
                 val maxCloseFill = if (isHolding) 1.06f else 1.00f
                 fillZoneMin = 0.68f
@@ -1089,8 +1629,16 @@ class MainActivity : AppCompatActivity() {
         } else {
             !isTooCloseForLens
         }
+
+        // In Stationary Mode: block auto-snap until the asset has been rotated AND hands are clear
+        val isStationaryGateOk = if (isStationaryMode && !step.isTopOverhead) {
+            !awaitingTurn && isHandClear
+        } else {
+            true
+        }
+
         val isReadyToCapture = isSessionLocked && !isComplete && hasImuFix &&
-            isYawOk && isPitchRollOk && isStill && isAfSharp && isMlReady
+            isYawOk && isPitchRollOk && isStill && isAfSharp && isMlReady && isStationaryGateOk
 
         // 4. 3-Second Anti-Blur Auto-Capture Countdown
         var snapProgress = 0f
@@ -1131,6 +1679,7 @@ class MainActivity : AppCompatActivity() {
         val stillnessFrac = (1f - (smoothGyroRadPerSec / 0.45f)).coerceIn(0f, 1f)
         hudOverlay.updateHudState(
             sessionLocked = isSessionLocked,
+            stationaryMode = isStationaryMode,
             topMode = isSessionLocked && !isComplete && step.isTopOverhead,
             targetOrbitDeg = step.targetOrbitDeg.toFloat(),
             currentOrbitDeg = currentOrbitDeg,
@@ -1156,6 +1705,16 @@ class MainActivity : AppCompatActivity() {
             limitingAxis = limitingAxisTag,
             focusLabel = focusLabel,
             afSharp = isAfSharp,
+            trackState = trackState,
+            markerLabel = markerLabel,
+            markerX = markerX,
+            markerY = markerY,
+            originX = originX,
+            originY = originY,
+            slideProgress = slideProgress,
+            awaitingTurn = awaitingTurn,
+            handActive = handActiveNow,
+            handClear = isHandClear,
             allReady = isReadyToCapture,
             dwellProgress = snapProgress,
             countdownSec = countdownSec
@@ -1178,6 +1737,13 @@ class MainActivity : AppCompatActivity() {
                 distHint = distHint,
                 dominantFill = dominantFill,
                 focusLabel = focusLabel,
+                trackState = trackState,
+                markerLabel = markerLabel,
+                slideProgress = slideProgress,
+                awaitingTurn = awaitingTurn,
+                turnDetected = turnDetected,
+                handActive = handActiveNow,
+                isHandClear = isHandClear,
                 countdownSec = countdownSec
             )
         }
@@ -1196,6 +1762,13 @@ class MainActivity : AppCompatActivity() {
         distHint: String,
         dominantFill: Float,
         focusLabel: String,
+        trackState: SurfaceTrackState,
+        markerLabel: String,
+        slideProgress: Float,
+        awaitingTurn: Boolean,
+        turnDetected: Boolean,
+        handActive: Boolean,
+        isHandClear: Boolean,
         countdownSec: Int
     ) {
         if (isComplete) return
@@ -1208,7 +1781,7 @@ class MainActivity : AppCompatActivity() {
         setTextIfChanged(valScale, mlSummary)
 
         if (!isSessionLocked) {
-            setTextIfChanged(valDist, "YAW: 0° REF")
+            setTextIfChanged(valDist, if (isStationaryMode) "SPIN: READY" else "YAW: 0° REF")
             setTextIfChanged(valAlign, "P:${livePitchDeg.roundToInt()}° R:${liveRollDeg.roundToInt()}°")
 
             when {
@@ -1234,7 +1807,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 else -> {
                     setTextIfChanged(distIndicator, if (distHint.isNotEmpty()) distHint else "✓ FRONT FRAMED & UPRIGHT LEVEL", Color.parseColor("#3FB950"))
-                    setTextIfChanged(normalIndicator, "TAP LOCK FRONT (0°) & START BELOW", Color.parseColor("#3FB950"))
+                    setTextIfChanged(
+                        normalIndicator,
+                        if (isStationaryMode) "TAP START STATIONARY CAPTURE BELOW" else "TAP LOCK FRONT (0°) & START BELOW",
+                        Color.parseColor("#3FB950")
+                    )
                 }
             }
             setTextIfChanged(
@@ -1249,31 +1826,63 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Session locked — guide active cardinal shot
+        // Session active
         if (step.isTopOverhead) {
-            setTextIfChanged(valDist, "HDG: ${yawErrDeg.roundToInt()}°")
+            setTextIfChanged(valDist, if (isStationaryMode) "SPIN: TOP" else "HDG: ${yawErrDeg.roundToInt()}°")
             setTextIfChanged(valAlign, "DOWN: ${liveDownTiltDeg.roundToInt()}°")
+        } else if (isStationaryMode) {
+            val spinStatus = when {
+                handActive -> "HAND IN"
+                awaitingTurn -> "TURN ~90°"
+                trackState == SurfaceTrackState.TRACKING -> "SLIDE ${(slideProgress * 100).roundToInt()}%"
+                trackState == SurfaceTrackState.SPARSE_TEXTURE -> "SPARSE OK"
+                else -> "SPIN: READY"
+            }
+            setTextIfChanged(valDist, spinStatus)
+            setTextIfChanged(valAlign, "P:${livePitchDeg.roundToInt()}° R:${liveRollDeg.roundToInt()}°")
         } else {
             setTextIfChanged(valDist, "YAW: ${if (yawErrDeg >= 0f) "+" else ""}${yawErrDeg.roundToInt()}°")
             setTextIfChanged(valAlign, "P:${livePitchDeg.roundToInt()}° R:${liveRollDeg.roundToInt()}°")
         }
 
         if (countdownSec > 0) {
-            setTextIfChanged(distIndicator, "✓ ALL AXES & FOCUS LOCKED — HOLD (${countdownSec}s)", Color.parseColor("#3FB950"))
+            setTextIfChanged(distIndicator, "✓ READY & HANDS CLEAR — HOLD (${countdownSec}s)", Color.parseColor("#3FB950"))
             setTextIfChanged(normalIndicator, "CAPTURING FULL-RES SHARP PLATE IN $countdownSec...", Color.parseColor("#3FB950"))
-            setTextIfChanged(centerIndicator, "DO NOT MOVE PHONE ($focusLabel)", Color.parseColor("#3FB950"))
+            setTextIfChanged(centerIndicator, "DO NOT MOVE PHONE OR ASSET ($focusLabel)", Color.parseColor("#3FB950"))
             return
         }
 
-        // Line 1: Cardinal Yaw / Orbit Guidance
-        if (isYawOk) {
-            setTextIfChanged(distIndicator, "✓ ${step.id.uppercase(Locale.US)} ANGLE ALIGNED", Color.parseColor("#3FB950"))
-        } else if (step.isTopOverhead) {
-            val dir = if (yawErrDeg > 0f) "ROTATE PHONE RIGHT" else "ROTATE PHONE LEFT"
-            setTextIfChanged(distIndicator, "$dir ${abs(yawErrDeg).roundToInt()}° TO ALIGN TOP", Color.parseColor("#E3B341"))
+        // Line 1: Stationary Turn Guidance vs. Orbit Yaw Guidance
+        if (isStationaryMode && !step.isTopOverhead) {
+            when {
+                handActive -> {
+                    setTextIfChanged(distIndicator, "✋ ROTATING ASSET — REMOVE HAND TO SNAP", Color.parseColor("#D2A8FF"))
+                }
+                awaitingTurn && !turnDetected -> {
+                    val cue = when (trackState) {
+                        SurfaceTrackState.SPARSE_TEXTURE -> "ROTATE ASSET ~90° TO ${step.id.uppercase(Locale.US)} (SPARSE TEXTURE)"
+                        SurfaceTrackState.TRACKING -> "TURN ~90° — WATCH [$markerLabel] SLIDE TO EDGE"
+                        else -> "ROTATE ASSET ~90° TO ${step.id.uppercase(Locale.US)}"
+                    }
+                    setTextIfChanged(distIndicator, cue, Color.parseColor("#D2A8FF"))
+                }
+                awaitingTurn && turnDetected && !isHandClear -> {
+                    setTextIfChanged(distIndicator, "✓ TURN DETECTED — WAITING FOR HAND CLEAR...", Color.parseColor("#E3B341"))
+                }
+                else -> {
+                    setTextIfChanged(distIndicator, "✓ ${step.id.uppercase(Locale.US)} READY (HANDS CLEAR)", Color.parseColor("#3FB950"))
+                }
+            }
         } else {
-            val dir = if (yawErrDeg < 0f) "ORBIT RIGHT →" else "← ORBIT LEFT"
-            setTextIfChanged(distIndicator, "$dir ${abs(yawErrDeg).roundToInt()}° TO ${step.id.uppercase(Locale.US)}", Color.parseColor("#F85149"))
+            if (isYawOk) {
+                setTextIfChanged(distIndicator, "✓ ${step.id.uppercase(Locale.US)} ANGLE ALIGNED", Color.parseColor("#3FB950"))
+            } else if (step.isTopOverhead) {
+                val dir = if (yawErrDeg > 0f) "ROTATE PHONE RIGHT" else "ROTATE PHONE LEFT"
+                setTextIfChanged(distIndicator, "$dir ${abs(yawErrDeg).roundToInt()}° TO ALIGN TOP", Color.parseColor("#E3B341"))
+            } else {
+                val dir = if (yawErrDeg < 0f) "ORBIT RIGHT →" else "← ORBIT LEFT"
+                setTextIfChanged(distIndicator, "$dir ${abs(yawErrDeg).roundToInt()}° TO ${step.id.uppercase(Locale.US)}", Color.parseColor("#F85149"))
+            }
         }
 
         // Line 2: Upright Pitch/Roll or Overhead Bubble Level
@@ -1301,7 +1910,7 @@ class MainActivity : AppCompatActivity() {
                 setTextIfChanged(centerIndicator, distHint, Color.parseColor("#E3B341"))
             }
             isMlGatingEnabled && !boxCentered -> {
-                setTextIfChanged(centerIndicator, "SLIDE PHONE TO CENTER ASSET ON CROSSHAIR", Color.parseColor("#58A6FF"))
+                setTextIfChanged(centerIndicator, "CENTER ASSET ON CROSSHAIR", Color.parseColor("#58A6FF"))
             }
             !isAfSharp -> {
                 setTextIfChanged(centerIndicator, "WAITING FOR SHARP AUTOFOCUS LOCK...", Color.parseColor("#E3B341"))
@@ -1326,7 +1935,6 @@ class MainActivity : AppCompatActivity() {
         val snappedIdx = currentStepIdx
         val step = sequence[snappedIdx]
 
-        // Lock Shot 1's actual close-up height as the matched-scale caliper for Shots 2..4
         if (snappedIdx == 0 && hasTrackedObject && previewView.height > 0) {
             targetScaleHeightFrac = (smoothBox.height() / previewView.height.toFloat()).coerceIn(0.20f, 0.74f)
             hasLockedReferenceScale = true
@@ -1375,6 +1983,7 @@ class MainActivity : AppCompatActivity() {
                             logDebug("✓ Captured ${step.id} (${file.length() / 1024} KB, rot=${rotDeg}°, focus=${String.format(Locale.US, "%.1f", liveFocusDiopters)}D)")
 
                             if (currentStepIdx >= sequence.size) {
+                                clearSurfaceTracker()
                                 targetBadge.text = "✓ ALL ${sequence.size} PLATES STORED LOCALLY"
                                 targetBadge.setTextColor(Color.parseColor("#3FB950"))
                                 distIndicator.text = "CAPTURE COMPLETE"
@@ -1384,8 +1993,20 @@ class MainActivity : AppCompatActivity() {
                                 forceSnapBtn.visibility = View.GONE
                                 scaleBar.visibility = View.GONE
                             } else {
-                                targetBadge.text = sequence[currentStepIdx].label
-                                forceSnapBtn.text = "FORCE SNAP [${sequence[currentStepIdx].id.uppercase(Locale.US)}]"
+                                val nextStep = sequence[currentStepIdx]
+                                targetBadge.text = nextStep.label
+                                forceSnapBtn.text = "FORCE SNAP [${nextStep.id.uppercase(Locale.US)}]"
+
+                                // In Stationary Mode, seed the 2D surface-slide marker onto the just-captured face
+                                // and arm the hand-clear turn gate for the next side shot
+                                if (isStationaryMode && !nextStep.isTopOverhead) {
+                                    synchronized(trackerLock) {
+                                        pendingSeedLabel = "${step.id.uppercase(Locale.US)} ✓"
+                                        pendingArmTurnGate = true
+                                    }
+                                } else {
+                                    clearSurfaceTracker()
+                                }
                             }
                         }
                     } catch (e: Exception) {
@@ -1576,7 +2197,7 @@ class MainActivity : AppCompatActivity() {
             }
             val sv = ScrollView(this).apply { addView(tv) }
             AlertDialog.Builder(this)
-                .setTitle("CameraX + Focus Guard + ML Diagnostics")
+                .setTitle("CameraX + Surface-Slide Tracker Diagnostics")
                 .setView(sv)
                 .setPositiveButton("OK", null)
                 .setNeutralButton("Clear") { _, _ -> debugLog.clear() }
@@ -1586,15 +2207,15 @@ class MainActivity : AppCompatActivity() {
 
     // =========================================================================
     // 60 FPS VISUAL GUIDANCE OVERLAY
-    // (ML Corner Brackets, Live Distance-Fill Meter, Calipers, Compass Tape,
-    //  Dual-Axis Artificial Horizon / Top Bubble Level, Stillness & 3s Arc)
     // =========================================================================
     enum class BoxVisualState { SEARCHING, ADJUST, TOO_CLOSE, LOCKED }
     enum class DistanceState { SEARCHING, TOO_FAR, OPTIMAL, OPTICAL_FLOOR, TOO_CLOSE }
+    enum class SurfaceTrackState { INACTIVE, TRACKING, EDGE_REACHED, ROTATED_OUT_OF_VIEW, SPARSE_TEXTURE }
 
     inner class CaptureHudOverlayView(context: Context) : View(context) {
 
         private var sSessionLocked = false
+        private var sStationaryMode = true
         private var sTopMode = false
         private var sTargetOrbitDeg = 0f
         private var sCurrentOrbitDeg = 0f
@@ -1620,6 +2241,16 @@ class MainActivity : AppCompatActivity() {
         private var sLimitingAxis = "W/H"
         private var sFocusLabel = "AF"
         private var sAfSharp = true
+        private var sTrackState = SurfaceTrackState.INACTIVE
+        private var sMarkerLabel = "FRONT ✓"
+        private var sMarkerX = 0f
+        private var sMarkerY = 0f
+        private var sOriginX = 0f
+        private var sOriginY = 0f
+        private var sSlideProgress = 0f
+        private var sAwaitingTurn = false
+        private var sHandActive = false
+        private var sHandClear = true
         private var sAllReady = false
         private var sDwellProgress = 0f
         private var sCountdownSec = 0
@@ -1628,6 +2259,7 @@ class MainActivity : AppCompatActivity() {
         private val goldColor = Color.parseColor("#E3B341")
         private val redColor = Color.parseColor("#F85149")
         private val blueColor = Color.parseColor("#58A6FF")
+        private val purpleColor = Color.parseColor("#D2A8FF")
 
         private val bracketGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -1668,6 +2300,13 @@ class MainActivity : AppCompatActivity() {
         private val meterLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+
+        private val markerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 23f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
@@ -1750,6 +2389,7 @@ class MainActivity : AppCompatActivity() {
 
         fun updateHudState(
             sessionLocked: Boolean,
+            stationaryMode: Boolean,
             topMode: Boolean,
             targetOrbitDeg: Float,
             currentOrbitDeg: Float,
@@ -1775,11 +2415,22 @@ class MainActivity : AppCompatActivity() {
             limitingAxis: String,
             focusLabel: String,
             afSharp: Boolean,
+            trackState: SurfaceTrackState,
+            markerLabel: String,
+            markerX: Float,
+            markerY: Float,
+            originX: Float,
+            originY: Float,
+            slideProgress: Float,
+            awaitingTurn: Boolean,
+            handActive: Boolean,
+            handClear: Boolean,
             allReady: Boolean,
             dwellProgress: Float,
             countdownSec: Int
         ) {
             sSessionLocked = sessionLocked
+            sStationaryMode = stationaryMode
             sTopMode = topMode
             sTargetOrbitDeg = targetOrbitDeg
             sCurrentOrbitDeg = currentOrbitDeg
@@ -1805,6 +2456,16 @@ class MainActivity : AppCompatActivity() {
             sLimitingAxis = limitingAxis
             sFocusLabel = focusLabel
             sAfSharp = afSharp
+            sTrackState = trackState
+            sMarkerLabel = markerLabel
+            sMarkerX = markerX
+            sMarkerY = markerY
+            sOriginX = originX
+            sOriginY = originY
+            sSlideProgress = slideProgress
+            sAwaitingTurn = awaitingTurn
+            sHandActive = handActive
+            sHandClear = handClear
             sAllReady = allReady
             sDwellProgress = dwellProgress
             sCountdownSec = countdownSec
@@ -1854,15 +2515,24 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawCircle(bx, by, 8f, bubbleFillPaint)
             }
 
-            // 3. Live Vertical Distance-Fill & Lens-Focus Meter (Left Edge)
-            drawDistanceFillMeter(canvas, h, cy)
-
-            // 4. Sliding Cardinal Compass Ribbon (Top Center, active once Front 0° is locked)
-            if (sSessionLocked && !sTopMode) {
-                drawCardinalCompassTape(canvas, w, h)
+            // 3. 2D Surface-Slide Captured-Face Badge (Stationary Mode, all shapes)
+            if (sSessionLocked && sStationaryMode && !sTopMode && sTrackState != SurfaceTrackState.INACTIVE) {
+                drawSurfaceSlideMarker(canvas, w, h)
             }
 
-            // 5. Gyro Stillness Ring
+            // 4. Live Vertical Distance-Fill & Lens-Focus Meter (Left Edge)
+            drawDistanceFillMeter(canvas, h, cy)
+
+            // 5. Top Guidance Bar: Turn-Progress Banner (SPIN) or Cardinal Compass Ribbon (ORBIT)
+            if (sSessionLocked && !sTopMode) {
+                if (sStationaryMode) {
+                    drawStationaryTurnRibbon(canvas, w, h)
+                } else {
+                    drawCardinalCompassTape(canvas, w, h)
+                }
+            }
+
+            // 6. Gyro Stillness Ring
             val reticleR = 68f
             val shakeExtraR = (1f - sStillnessFrac) * 44f
             stillnessPaint.color = if (sStillOk) {
@@ -1872,7 +2542,7 @@ class MainActivity : AppCompatActivity() {
             }
             canvas.drawCircle(cx, cy, reticleR + shakeExtraR, stillnessPaint)
 
-            // 6. Center Bullseye + Dual-Axis Artificial Horizon (or 2D Top Bubble Level)
+            // 7. Center Bullseye + Dual-Axis Artificial Horizon (or 2D Top Bubble Level)
             reticlePaint.color = if (sAllReady) greenColor else Color.argb(155, 255, 255, 255)
             reticlePaint.strokeWidth = if (sAllReady) 4.5f else 3.0f
             canvas.drawCircle(cx, cy, reticleR, reticlePaint)
@@ -1885,11 +2555,13 @@ class MainActivity : AppCompatActivity() {
                 bubbleFillPaint.color = if (sLevelOk) greenColor else goldColor
                 canvas.drawCircle(bx, by, 14f, bubbleFillPaint)
 
-                val hdgRad = Math.toRadians(sYawErrDeg.toDouble()).toFloat()
-                val tx = cx + sin(hdgRad) * (reticleR + 14f)
-                val ty = cy - cos(hdgRad) * (reticleR + 14f)
-                bubbleFillPaint.color = if (sYawOk) greenColor else redColor
-                canvas.drawCircle(tx, ty, 8f, bubbleFillPaint)
+                if (!sStationaryMode) {
+                    val hdgRad = Math.toRadians(sYawErrDeg.toDouble()).toFloat()
+                    val tx = cx + sin(hdgRad) * (reticleR + 14f)
+                    val ty = cy - cos(hdgRad) * (reticleR + 14f)
+                    bubbleFillPaint.color = if (sYawOk) greenColor else redColor
+                    canvas.drawCircle(tx, ty, 8f, bubbleFillPaint)
+                }
             } else {
                 canvas.drawLine(cx - reticleR - 22f, cy, cx - reticleR - 6f, cy, reticlePaint)
                 canvas.drawLine(cx + reticleR + 6f, cy, cx + reticleR + 22f, cy, reticlePaint)
@@ -1908,7 +2580,7 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawLine(cx + hdx * innerGap, hy + hdy * innerGap, cx + hdx * outerEnd, hy + hdy * outerEnd, horizonPaint)
             }
 
-            // 7. 3-Second Anti-Blur Countdown Arc & Badge
+            // 8. 3-Second Anti-Blur Countdown Arc & Badge
             if (sCountdownSec > 0 || sDwellProgress > 0.01f) {
                 val arcR = reticleR + 11f
                 dwellArcRect.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
@@ -1932,6 +2604,87 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        private fun drawSurfaceSlideMarker(canvas: Canvas, screenW: Float, screenH: Float) {
+            if (sTrackState != SurfaceTrackState.TRACKING && sTrackState != SurfaceTrackState.EDGE_REACHED) return
+
+            val mx = sMarkerX.coerceIn(70f, screenW - 70f)
+            val my = sMarkerY.coerceIn(screenH * 0.16f, screenH * 0.82f)
+            val badgeColor = if (sTrackState == SurfaceTrackState.EDGE_REACHED) greenColor else purpleColor
+
+            // Slide vector trail from capture origin -> live rotated surface position
+            val slideDist = hypot(mx - sOriginX, my - sOriginY)
+            if (slideDist > 12f) {
+                guideLinePaint.color = Color.argb(175, Color.red(badgeColor), Color.green(badgeColor), Color.blue(badgeColor))
+                canvas.drawLine(sOriginX, sOriginY, mx, my, guideLinePaint)
+                bubbleFillPaint.color = Color.argb(135, 255, 255, 255)
+                canvas.drawCircle(sOriginX, sOriginY, 6f, bubbleFillPaint)
+            }
+
+            // Pin dot stuck to the tracked texture patch
+            bubbleFillPaint.color = badgeColor
+            canvas.drawCircle(mx, my, 10f, bubbleFillPaint)
+            reticlePaint.color = Color.WHITE
+            reticlePaint.strokeWidth = 2.5f
+            canvas.drawCircle(mx, my, 10f, reticlePaint)
+
+            // Floating captured-side pill directly above the tracked surface point
+            val label = if (sTrackState == SurfaceTrackState.EDGE_REACHED) "$sMarkerLabel (90°)" else sMarkerLabel
+            val pillW = (markerTextPaint.measureText(label) + 32f).coerceAtLeast(126f)
+            val pillH = 42f
+            val pillLeft = (mx - pillW * 0.5f).coerceIn(16f, screenW - pillW - 16f)
+            val pillBottom = my - 18f
+            val pillTop = pillBottom - pillH
+            badgeRect.set(pillLeft, pillTop, pillLeft + pillW, pillBottom)
+
+            canvas.drawRoundRect(badgeRect, 14f, 14f, badgeBgPaint)
+            badgeBorderPaint.color = badgeColor
+            canvas.drawRoundRect(badgeRect, 14f, 14f, badgeBorderPaint)
+
+            markerTextPaint.color = badgeColor
+            val ty = badgeRect.centerY() - (markerTextPaint.descent() + markerTextPaint.ascent()) * 0.5f
+            canvas.drawText(label, badgeRect.centerX(), ty, markerTextPaint)
+        }
+
+        private fun drawStationaryTurnRibbon(canvas: Canvas, screenW: Float, screenH: Float) {
+            val tapeW = screenW * 0.68f
+            val tapeH = 48f
+            val left = (screenW - tapeW) * 0.5f
+            val top = screenH * 0.165f
+            tapeRect.set(left, top, left + tapeW, top + tapeH)
+
+            val accent = when {
+                sHandActive -> goldColor
+                !sAwaitingTurn && sHandClear -> greenColor
+                else -> purpleColor
+            }
+
+            canvas.drawRoundRect(tapeRect, 14f, 14f, tapeBgPaint)
+            badgeBorderPaint.color = accent
+            canvas.drawRoundRect(tapeRect, 14f, 14f, badgeBorderPaint)
+
+            // Subtle horizontal slide-progress bar fill inside the ribbon when surface tracker is active
+            if (sTrackState == SurfaceTrackState.TRACKING || sTrackState == SurfaceTrackState.EDGE_REACHED) {
+                val fillW = (sSlideProgress.coerceIn(0f, 1f) * tapeW)
+                boxFillPaint.color = Color.argb(55, Color.red(accent), Color.green(accent), Color.blue(accent))
+                meterFillRect.set(tapeRect.left, tapeRect.top, tapeRect.left + fillW, tapeRect.bottom)
+                canvas.drawRoundRect(meterFillRect, 14f, 14f, boxFillPaint)
+            }
+
+            val text = when {
+                sHandActive -> "✋ HAND IN FRAME — TURN & CLEAR"
+                !sAwaitingTurn && sHandClear -> "✓ STATIONARY READY · HANDS CLEAR"
+                sTrackState == SurfaceTrackState.ROTATED_OUT_OF_VIEW -> "✓ [$sMarkerLabel] PAST EDGE — CLEAR HAND"
+                sTrackState == SurfaceTrackState.EDGE_REACHED -> "✓ ~90° REACHED — REMOVE HAND"
+                sTrackState == SurfaceTrackState.SPARSE_TEXTURE -> "SPARSE TEXTURE · TURN ~90° & CLEAR"
+                sTrackState == SurfaceTrackState.TRACKING -> "SLIDE [$sMarkerLabel] TO EDGE (${(sSlideProgress * 100).roundToInt().coerceAtMost(100)}%)"
+                else -> "ROTATE ASSET ~90° & REMOVE HAND"
+            }
+
+            tapeTextPaint.color = accent
+            val ty = tapeRect.centerY() - (tapeTextPaint.descent() + tapeTextPaint.ascent()) * 0.5f
+            canvas.drawText(text, tapeRect.centerX(), ty, tapeTextPaint)
+        }
+
         private fun drawDistanceFillMeter(canvas: Canvas, screenH: Float, cy: Float) {
             val barH = (screenH * 0.24f).coerceIn(220f, 360f)
             val barW = 18f
@@ -1940,23 +2693,19 @@ class MainActivity : AppCompatActivity() {
             val bottom = cy + barH * 0.5f
             val maxGaugeScale = 1.25f
 
-            // Dark pill container behind the gauge
             badgeRect.set(centerX - 36f, top - 44f, centerX + 36f, bottom + 56f)
             canvas.drawRoundRect(badgeRect, 14f, 14f, tapeBgPaint)
 
-            // Track
             meterTrackRect.set(centerX - barW * 0.5f, top, centerX + barW * 0.5f, bottom)
             boxFillPaint.color = Color.argb(120, 48, 54, 61)
             canvas.drawRoundRect(meterTrackRect, 9f, 9f, boxFillPaint)
 
-            // Green sweet-spot window (0.68..1.00 normalized fill)
             val zoneTopY = bottom - (sFillZoneMax / maxGaugeScale).coerceIn(0f, 1f) * barH
             val zoneBotY = bottom - (sFillZoneMin / maxGaugeScale).coerceIn(0f, 1f) * barH
             meterZoneRect.set(meterTrackRect.left, zoneTopY, meterTrackRect.right, zoneBotY)
             boxFillPaint.color = Color.argb(95, 63, 185, 80)
             canvas.drawRect(meterZoneRect, boxFillPaint)
 
-            // Live fill level
             val fillColor = when (sDistState) {
                 DistanceState.OPTIMAL, DistanceState.OPTICAL_FLOOR -> greenColor
                 DistanceState.TOO_CLOSE -> redColor
@@ -1970,17 +2719,14 @@ class MainActivity : AppCompatActivity() {
                 boxFillPaint.color = fillColor
                 canvas.drawRoundRect(meterFillRect, 9f, 9f, boxFillPaint)
 
-                // Horizontal marker notch across the live level
                 horizonPaint.color = Color.WHITE
                 canvas.drawLine(meterTrackRect.left - 7f, fillY, meterTrackRect.right + 7f, fillY, horizonPaint)
             }
 
-            // Top label: limiting axis & fill percentage
             meterLabelPaint.color = fillColor
             val topTxt = if (sHasBox) "${sLimitingAxis} ${(sDominantFill * 100f).roundToInt()}%" else "FILL"
             canvas.drawText(topTxt, centerX, top - 16f, meterLabelPaint)
 
-            // Bottom label: optical lens distance + AF sharpness indicator dot
             meterLabelPaint.color = if (sAfSharp) Color.parseColor("#E6EDF3") else goldColor
             canvas.drawText(sFocusLabel, centerX, bottom + 22f, meterLabelPaint)
 
