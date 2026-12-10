@@ -21,6 +21,7 @@ import android.media.ToneGenerator
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.view.Gravity
@@ -45,6 +46,12 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.framework.image.MPImage
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.objects.DetectedObject
 import com.google.mlkit.vision.objects.ObjectDetection
@@ -107,25 +114,29 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullPreviewLabel: TextView
     private lateinit var closePreviewBtn: Button
 
-    private val debugLog = StringBuilder("App Initialized (CameraX + Stationary 2D Surface-Slide Tracker + Hand-Clear Snap)\n")
+    private val debugLog = StringBuilder("App Initialized (CameraX + MediaPipe Hand Landmarker + 2D Surface-Slide)\n")
     private var toneGen: ToneGenerator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var ioExecutor: ExecutorService
     private lateinit var mlExecutor: ExecutorService
 
     // =========================================================
-    // CAMERAX, CAMERA2 FOCUS GUARD & ML KIT DETECTOR
+    // CAMERAX, CAMERA2 FOCUS GUARD, ML KIT & MEDIAPIPE HANDS
     // =========================================================
     private var cameraProvider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
     private var imageCapture: ImageCapture? = null
     private var objectDetector: ObjectDetector? = null
+    private val handLandmarkerLock = Any()
+    private var handLandmarker: HandLandmarker? = null
+    private var lastMpDispatchMs = 0L
+    private var lastMpTimestampMs = 0L
+
     private var isCameraReady = false
     private var isTorchEnabled = false
     private var isMlGatingEnabled = true
     private var isStationaryMode = true // Default ON: stationary phone + rotate asset
 
-    // Cached PreviewView dimensions (updated on UI thread, read safely on mlExecutor)
     @Volatile private var cachedViewW = 0f
     @Volatile private var cachedViewH = 0f
 
@@ -242,8 +253,7 @@ class MainActivity : AppCompatActivity() {
     private var hasLockedReferenceScale = false
 
     // =========================================================
-    // 2D SURFACE-SLIDE TRACKER & HAND-CLEAR MOTION ENGINE
-    // (Operates on CameraX YUV_420_888 luma plane for ALL shapes)
+    // 2D SURFACE-SLIDE TRACKER (ZNCC) + MEDIAPIPE SEMANTIC HAND STATE
     // =========================================================
     private val trackerLock = Any()
     private val lumaW = 120
@@ -252,9 +262,7 @@ class MainActivity : AppCompatActivity() {
     private val patchSize = (patchRad * 2 + 1) * (patchRad * 2 + 1)
 
     private var currLuma = ByteArray(lumaW * lumaH)
-    private var prevLuma = ByteArray(lumaW * lumaH)
     private var refSnapLuma = ByteArray(lumaW * lumaH)
-    private var hasPrevLuma = false
     private var hasRefSnapLuma = false
 
     private data class TrackedPatch(
@@ -272,7 +280,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingSeedLabel: String? = null
     private var pendingArmTurnGate = false
 
-    // Shared tracker & hand-clear state (guarded by trackerLock)
+    // Shared tracker & MediaPipe Hand state (guarded by trackerLock)
     private var tMarkerLabel = "FRONT ✓"
     private var tTrackState = SurfaceTrackState.INACTIVE
     private var tMarkerScreenX = 0f
@@ -283,9 +291,11 @@ class MainActivity : AppCompatActivity() {
     private var tMaxSlideProgress = 0f
     private var tAwaitingTurn = false
     private var tTurnDetected = false
-    private var tTurnMotionFrames = 0
-    private var tLastRoiMotionMs = 0L
+    private var tHandPresenceFrames = 0
     private var tIsHandActive = false
+    private var tLastHandSeenMs = 0L
+    private var tLastMpResultMs = 0L
+    private val tHandLandmarksScreen = mutableListOf<FloatArray>()
     private val tSharedBox = RectF()
     private var tHasSharedBox = false
 
@@ -407,6 +417,7 @@ class MainActivity : AppCompatActivity() {
         setupTelemetryButtons()
         buildThumbnailStrip()
         initSensors()
+        initHandLandmarkerAsync()
         updateStartButtonLabel()
 
         actionButton.setOnClickListener {
@@ -499,11 +510,128 @@ class MainActivity : AppCompatActivity() {
             sensorManager.unregisterListener(imuListener)
             if (isTorchEnabled) setTorchEnabled(false, showToast = false)
             cameraProvider?.unbindAll()
+            synchronized(handLandmarkerLock) {
+                handLandmarker?.close()
+                handLandmarker = null
+            }
             objectDetector?.close()
             objectDetector = null
             ioExecutor.shutdownNow()
             mlExecutor.shutdownNow()
         } catch (_: Exception) {}
+    }
+
+    // =========================================================================
+    // MEDIAPIPE HAND LANDMARKER (SEMANTIC HUMAN HAND DETECTOR)
+    // =========================================================================
+    private fun initHandLandmarkerAsync() {
+        mlExecutor.execute {
+            try {
+                val baseOptions = BaseOptions.builder()
+                    .setModelAssetPath("hand_landmarker.task")
+                    .build()
+
+                val options = HandLandmarker.HandLandmarkerOptions.builder()
+                    .setBaseOptions(baseOptions)
+                    .setRunningMode(RunningMode.LIVE_STREAM)
+                    .setNumHands(2)
+                    .setMinHandDetectionConfidence(0.50f)
+                    .setMinHandPresenceConfidence(0.50f)
+                    .setMinTrackingConfidence(0.45f)
+                    .setResultListener { result, inputImage ->
+                        onMediaPipeHandsResult(result, inputImage)
+                    }
+                    .setErrorListener { error ->
+                        Log.e("HandLandmarker", "MediaPipe runtime error", error)
+                        logDebug("⚠️ MediaPipe Error: ${error.message}")
+                    }
+                    .build()
+
+                val created = HandLandmarker.createFromOptions(applicationContext, options)
+                synchronized(handLandmarkerLock) {
+                    handLandmarker = created
+                }
+                logDebug("✓ MediaPipe Hand Landmarker Active (LIVE_STREAM, 2 hands)")
+            } catch (e: Exception) {
+                Log.e("HandLandmarker", "Failed to initialize HandLandmarker", e)
+                logDebug("❌ MediaPipe Init Failed: ${e.message}")
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        "Hand model unavailable (${e.javaClass.simpleName}) — check hand_landmarker.task",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun dispatchToHandLandmarker(rawBmp: Bitmap, rotDeg: Int) {
+        val maxSide = max(rawBmp.width, rawBmp.height).coerceAtLeast(1)
+        val scale = (320f / maxSide).coerceAtMost(1f)
+        val m = android.graphics.Matrix().apply {
+            if (rotDeg != 0) postRotate(rotDeg.toFloat())
+            if (scale < 1f) postScale(scale, scale)
+        }
+        val uprightBmp = if (m.isIdentity) {
+            rawBmp
+        } else {
+            Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, false)
+        }
+        val mpImage = BitmapImageBuilder(uprightBmp).build()
+
+        // MediaPipe LIVE_STREAM strictly requires monotonically increasing timestamps
+        val rawTs = SystemClock.uptimeMillis()
+        val ts = if (rawTs <= lastMpTimestampMs) lastMpTimestampMs + 1L else rawTs
+        lastMpTimestampMs = ts
+
+        synchronized(handLandmarkerLock) {
+            handLandmarker?.detectAsync(mpImage, ts)
+        }
+    }
+
+    private fun onMediaPipeHandsResult(result: HandLandmarkerResult, inputImage: MPImage) {
+        val now = System.currentTimeMillis()
+        val hands = result.landmarks()
+        val hasHand = hands.isNotEmpty()
+
+        val viewW = cachedViewW
+        val viewH = cachedViewH
+        val imgW = inputImage.width.toFloat().coerceAtLeast(1f)
+        val imgH = inputImage.height.toFloat().coerceAtLeast(1f)
+        val scale = if (viewW > 0f && viewH > 0f) max(viewW / imgW, viewH / imgH) else 1f
+        val offsetX = (viewW - imgW * scale) * 0.5f
+        val offsetY = (viewH - imgH * scale) * 0.5f
+
+        val mappedHands = ArrayList<FloatArray>(hands.size)
+        if (hasHand && viewW > 0f && viewH > 0f) {
+            for (hand in hands) {
+                val pts = FloatArray(hand.size * 2)
+                for (i in hand.indices) {
+                    val lm = hand[i]
+                    pts[i * 2] = (lm.x() * imgW) * scale + offsetX
+                    pts[i * 2 + 1] = (lm.y() * imgH) * scale + offsetY
+                }
+                mappedHands.add(pts)
+            }
+        }
+
+        synchronized(trackerLock) {
+            tLastMpResultMs = now
+            tIsHandActive = hasHand
+            tHandLandmarksScreen.clear()
+            tHandLandmarksScreen.addAll(mappedHands)
+
+            if (hasHand) {
+                tLastHandSeenMs = now
+                if (tAwaitingTurn) {
+                    tHandPresenceFrames++
+                    if (tHandPresenceFrames >= 2) {
+                        tTurnDetected = true
+                    }
+                }
+            }
+        }
     }
 
     // =========================================================================
@@ -583,19 +711,41 @@ class MainActivity : AppCompatActivity() {
                     val imgW = if (rotDeg == 90 || rotDeg == 270) imageProxy.height.toFloat() else imageProxy.width.toFloat()
                     val imgH = if (rotDeg == 90 || rotDeg == 270) imageProxy.width.toFloat() else imageProxy.height.toFloat()
 
-                    // Run 2D Surface-Slide Tracker + Hand-Clear Motion Engine directly on Y-plane (< 1ms)
+                    var convertedBmp: Bitmap? = null
                     if (isStationaryMode && imageProxy.format == ImageFormat.YUV_420_888) {
-                        processLumaSurfaceAndMotion(imageProxy, rotDeg, imgW, imgH)
+                        // 2D Surface-Slide ZNCC patch tracker (uses duplicated Y-plane, zero side effects)
+                        processLumaSurfaceSlide(imageProxy, rotDeg, imgW, imgH)
+
+                        // MediaPipe Hand Landmarker (~15 FPS throttled, semantic human hands only)
+                        val nowUp = SystemClock.uptimeMillis()
+                        if ((nowUp - lastMpDispatchMs) >= 65L) {
+                            lastMpDispatchMs = nowUp
+                            try {
+                                convertedBmp = imageProxy.toBitmap()
+                                dispatchToHandLandmarker(convertedBmp, rotDeg)
+                            } catch (e: Exception) {
+                                Log.w("HandLandmarker", "Frame dispatch skipped: ${e.message}")
+                            }
+                        }
                     }
 
-                    val inputImage = InputImage.fromMediaImage(mediaImage, rotDeg)
-                    detector.process(inputImage)
-                        .addOnSuccessListener(mainExecutor) { objects ->
-                            onMlObjectsDetected(objects, imgW, imgH)
-                        }
-                        .addOnCompleteListener {
-                            imageProxy.close()
-                        }
+                    if (convertedBmp != null) {
+                        val inputImage = InputImage.fromBitmap(convertedBmp, rotDeg)
+                        imageProxy.close()
+                        detector.process(inputImage)
+                            .addOnSuccessListener(mainExecutor) { objects ->
+                                onMlObjectsDetected(objects, imgW, imgH)
+                            }
+                    } else {
+                        val inputImage = InputImage.fromMediaImage(mediaImage, rotDeg)
+                        detector.process(inputImage)
+                            .addOnSuccessListener(mainExecutor) { objects ->
+                                onMlObjectsDetected(objects, imgW, imgH)
+                            }
+                            .addOnCompleteListener {
+                                imageProxy.close()
+                            }
+                    }
                 }
 
                 provider.unbindAll()
@@ -618,7 +768,7 @@ class MainActivity : AppCompatActivity() {
 
                 val minCmStr = if (minFocusD > 0.1f) "${(100f / minFocusD).roundToInt()}cm" else "N/A"
                 logDebug(
-                    "✓ CameraX + Luma Tracker Active | MinFocus: $minCmStr (${String.format(Locale.US, "%.1f", minFocusD)}D, calib=$isLensFocusCalibrated)"
+                    "✓ CameraX + MediaPipe Active | MinFocus: $minCmStr (${String.format(Locale.US, "%.1f", minFocusD)}D, calib=$isLensFocusCalibrated)"
                 )
             } catch (e: Exception) {
                 Log.e("CameraInit", "Failed to bind CameraX", e)
@@ -629,7 +779,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 2D SURFACE-SLIDE TRACKER (ZNCC) + HAND-CLEAR MOTION DETECTOR
+    // 2D SURFACE-SLIDE TRACKER (ZNCC) & FLICKER-SAFE TURN BACKUP
     // =========================================================================
     private fun extractUprightLuma(imageProxy: ImageProxy, rotDeg: Int, out: ByteArray) {
         val yPlane = imageProxy.planes[0]
@@ -721,10 +871,16 @@ class MainActivity : AppCompatActivity() {
         return if (denom < 1e-3f) -1f else (dot / denom)
     }
 
-    private fun processLumaSurfaceAndMotion(imageProxy: ImageProxy, rotDeg: Int, imgW: Float, imgH: Float) {
+    private fun processLumaSurfaceSlide(imageProxy: ImageProxy, rotDeg: Int, imgW: Float, imgH: Float) {
         val viewW = cachedViewW
         val viewH = cachedViewH
         if (viewW <= 0f || viewH <= 0f || imgW <= 0f || imgH <= 0f) return
+
+        // Only extract luma when we need to seed, track surface patches, or check turntable turn
+        val needsLuma = synchronized(trackerLock) {
+            pendingSeedLabel != null || activePatches.isNotEmpty() || tAwaitingTurn
+        }
+        if (!needsLuma) return
 
         val now = System.currentTimeMillis()
         extractUprightLuma(imageProxy, rotDeg, currLuma)
@@ -739,7 +895,6 @@ class MainActivity : AppCompatActivity() {
         fun lumaToScreenY(ly: Float): Float = ((ly / lumaH) * imgH) * scale + offsetY
 
         synchronized(trackerLock) {
-            // Determine active asset ROI in luma coordinates (falls back to center 46% when ML is off/untracked)
             val roiL: Float
             val roiT: Float
             val roiR: Float
@@ -760,48 +915,7 @@ class MainActivity : AppCompatActivity() {
             val roiCx = (roiL + roiR) * 0.5f
             val roiCy = (roiT + roiB) * 0.5f
 
-            // 1. Hand-Clear Scene Motion Check (expanded ROI catches fingers reaching in to turn asset)
-            if (hasPrevLuma) {
-                val mL = (roiL - roiW * 0.22f).toInt().coerceIn(0, lumaW - 1)
-                val mR = (roiR + roiW * 0.22f).toInt().coerceIn(mL + 1, lumaW - 1)
-                val mT = (roiT - roiH * 0.16f).toInt().coerceIn(0, lumaH - 1)
-                val mB = (roiB + roiH * 0.10f).toInt().coerceIn(mT + 1, lumaH - 1)
-
-                var diffSum = 0L
-                var changedCount = 0
-                var totalPix = 0
-                var y = mT
-                while (y <= mB) {
-                    val rowOff = y * lumaW
-                    var x = mL
-                    while (x <= mR) {
-                        val a = currLuma[rowOff + x].toInt() and 0xFF
-                        val b = prevLuma[rowOff + x].toInt() and 0xFF
-                        val d = abs(a - b)
-                        diffSum += d
-                        if (d > 16) changedCount++
-                        totalPix++
-                        x += 2
-                    }
-                    y += 2
-                }
-                val meanDiff = if (totalPix > 0) diffSum.toFloat() / totalPix else 0f
-                val changedFrac = if (totalPix > 0) changedCount.toFloat() / totalPix else 0f
-                val handMovingNow = (changedFrac > 0.042f || meanDiff > 6.8f)
-
-                tIsHandActive = handMovingNow
-                if (handMovingNow) {
-                    tLastRoiMotionMs = now
-                    if (tAwaitingTurn) {
-                        tTurnMotionFrames++
-                        if (tTurnMotionFrames >= 4) {
-                            tTurnDetected = true
-                        }
-                    }
-                }
-            }
-
-            // 2. Seed Surface-Slide Patches immediately after a side capture completes
+            // 1. Seed Surface-Slide Patches immediately after a side capture completes
             val seedLabel = pendingSeedLabel
             if (seedLabel != null) {
                 pendingSeedLabel = null
@@ -809,7 +923,7 @@ class MainActivity : AppCompatActivity() {
                 tAwaitingTurn = pendingArmTurnGate
                 pendingArmTurnGate = false
                 tTurnDetected = false
-                tTurnMotionFrames = 0
+                tHandPresenceFrames = 0
                 tSlideProgress = 0f
                 tMaxSlideProgress = 0f
                 activePatches.clear()
@@ -817,7 +931,6 @@ class MainActivity : AppCompatActivity() {
                 System.arraycopy(currLuma, 0, refSnapLuma, 0, currLuma.size)
                 hasRefSnapLuma = true
 
-                // Candidate anchor points across the inner surface of ANY shape (avoiding outer background)
                 val candidates = arrayOf(
                     Pair(roiCx, roiCy),
                     Pair(roiCx, roiCy - roiH * 0.16f),
@@ -867,7 +980,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 3. Track Surface-Slide Patches Across Rotating Object (Pause update while hand occludes)
+            // 2. Track Surface-Slide Patches Across Rotating Object (Paused while MediaPipe sees a hand)
             if (activePatches.isNotEmpty() && !tIsHandActive &&
                 (tTrackState == SurfaceTrackState.TRACKING || tTrackState == SurfaceTrackState.EDGE_REACHED)
             ) {
@@ -889,7 +1002,6 @@ class MainActivity : AppCompatActivity() {
                     val pMaxY = min(searchMaxY, (p.ly + 10f).roundToInt())
                     if (pMinX > pMaxX || pMinY > pMaxY) continue
 
-                    // Coarse search (stride 2)
                     var bestX = p.lx.roundToInt().coerceIn(pMinX, pMaxX)
                     var bestY = p.ly.roundToInt().coerceIn(pMinY, pMaxY)
                     var bestScore = -2f
@@ -908,7 +1020,6 @@ class MainActivity : AppCompatActivity() {
                         sy += 2
                     }
 
-                    // Fine search (stride 1 around coarse peak)
                     val fMinX = max(pMinX, bestX - 2)
                     val fMaxX = min(pMaxX, bestX + 2)
                     val fMinY = max(pMinY, bestY - 2)
@@ -944,7 +1055,7 @@ class MainActivity : AppCompatActivity() {
 
                     val halfSpan = (roiW * 0.43f).coerceAtLeast(6f)
                     val slideFromCenter = abs(avgLx - roiCx) / halfSpan
-                    val slideFromInit = abs(avgLx - (activePatches[0].initLx)) / halfSpan
+                    val slideFromInit = abs(avgLx - activePatches[0].initLx) / halfSpan
                     tSlideProgress = max(slideFromCenter, slideFromInit * 0.9f).coerceIn(0f, 1.2f)
                     tMaxSlideProgress = max(tMaxSlideProgress, tSlideProgress)
 
@@ -955,43 +1066,55 @@ class MainActivity : AppCompatActivity() {
                         tTrackState = SurfaceTrackState.EDGE_REACHED
                     }
                 } else if (tTurnDetected || tMaxSlideProgress >= 0.42f) {
-                    // Captured face rotated past the outer silhouette edge around the object
                     tTrackState = SurfaceTrackState.ROTATED_OUT_OF_VIEW
                     tTurnDetected = true
                 }
             }
 
-            // 4. Sparse-Texture Appearance Backup (if user spun a blank/low-motion object slowly)
+            // 3. Brightness-Normalized Turntable Appearance Backup (handles hands-free spinning)
             if (tAwaitingTurn && !tTurnDetected && !tIsHandActive && hasRefSnapLuma &&
-                (now - tLastRoiMotionMs) > 300L
+                smoothGyroRadPerSec < 0.18f && (now - tLastHandSeenMs) > 350L
             ) {
-                val iL = (roiL + roiW * 0.18f).toInt().coerceIn(0, lumaW - 1)
-                val iR = (roiR - roiW * 0.18f).toInt().coerceIn(iL + 1, lumaW - 1)
-                val iT = (roiT + roiH * 0.18f).toInt().coerceIn(0, lumaH - 1)
-                val iB = (roiB - roiH * 0.18f).toInt().coerceIn(iT + 1, lumaH - 1)
-                var diffSum = 0L
+                val iL = (roiL + roiW * 0.20f).toInt().coerceIn(0, lumaW - 1)
+                val iR = (roiR - roiW * 0.20f).toInt().coerceIn(iL + 1, lumaW - 1)
+                val iT = (roiT + roiH * 0.20f).toInt().coerceIn(0, lumaH - 1)
+                val iB = (roiB - roiH * 0.20f).toInt().coerceIn(iT + 1, lumaH - 1)
+
+                var currSum = 0L
+                var refSum = 0L
                 var n = 0
                 var y = iT
                 while (y <= iB) {
                     val rowOff = y * lumaW
                     var x = iL
                     while (x <= iR) {
-                        diffSum += abs((currLuma[rowOff + x].toInt() and 0xFF) - (refSnapLuma[rowOff + x].toInt() and 0xFF))
+                        currSum += (currLuma[rowOff + x].toInt() and 0xFF)
+                        refSum += (refSnapLuma[rowOff + x].toInt() and 0xFF)
                         n++
                         x += 2
                     }
                     y += 2
                 }
-                if (n > 0 && (diffSum.toFloat() / n) > 16.5f) {
-                    tTurnDetected = true
+                if (n > 0) {
+                    val deltaMean = (currSum - refSum).toFloat() / n
+                    var normDiffSum = 0f
+                    y = iT
+                    while (y <= iB) {
+                        val rowOff = y * lumaW
+                        var x = iL
+                        while (x <= iR) {
+                            val a = (currLuma[rowOff + x].toInt() and 0xFF).toFloat()
+                            val b = (refSnapLuma[rowOff + x].toInt() and 0xFF).toFloat()
+                            normDiffSum += abs((a - b) - deltaMean)
+                            x += 2
+                        }
+                        y += 2
+                    }
+                    if ((normDiffSum / n) > 19.0f) {
+                        tTurnDetected = true
+                    }
                 }
             }
-
-            // Swap luma buffers for next frame (zero allocation)
-            val tmp = prevLuma
-            prevLuma = currLuma
-            currLuma = tmp
-            hasPrevLuma = true
         }
     }
 
@@ -1003,10 +1126,11 @@ class MainActivity : AppCompatActivity() {
             tTrackState = SurfaceTrackState.INACTIVE
             tAwaitingTurn = false
             tTurnDetected = false
-            tTurnMotionFrames = 0
+            tHandPresenceFrames = 0
             tSlideProgress = 0f
             tMaxSlideProgress = 0f
             tIsHandActive = false
+            tHandLandmarksScreen.clear()
             hasRefSnapLuma = false
         }
     }
@@ -1167,7 +1291,7 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(
             this,
             if (isStationaryMode) {
-                "Stationary Mode: Phone stays still, rotate asset (IMU yaw override ON)"
+                "Stationary Mode: MediaPipe hand detection + 2D surface-slide active"
             } else {
                 "Orbit Mode: Walk 90° around the asset using compass tape"
             },
@@ -1377,7 +1501,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 60 FPS IMU + DUAL-AXIS FILL + CAMERA2 FOCUS + 2D SURFACE-SLIDE LOOP
+    // 60 FPS IMU + DUAL-AXIS FILL + FOCUS + MEDIAPIPE HANDS + SURFACE-SLIDE LOOP
     // =========================================================================
     private fun normalizeAngleRad(rad: Float): Float {
         var a = rad
@@ -1403,7 +1527,7 @@ class MainActivity : AppCompatActivity() {
         cachedViewW = w
         cachedViewH = h
 
-        // Expire stale ML detections after 450ms
+        // Expire stale ML object detections after 450ms
         if (hasTrackedObject && (now - lastDetectionMs) > 450L) {
             hasTrackedObject = false
             synchronized(trackerLock) { tHasSharedBox = false }
@@ -1413,7 +1537,7 @@ class MainActivity : AppCompatActivity() {
         val step = sequence[stepIdx]
         val isComplete = isSessionLocked && currentStepIdx >= sequence.size
 
-        // Snapshot 2D Surface-Slide Tracker & Hand-Clear State atomically
+        // Snapshot MediaPipe Hand & 2D Surface-Slide state atomically
         val trackState: SurfaceTrackState
         val markerLabel: String
         val markerX: Float
@@ -1425,8 +1549,15 @@ class MainActivity : AppCompatActivity() {
         val turnDetected: Boolean
         val isHandClear: Boolean
         val handActiveNow: Boolean
+        val handLandmarksSnapshot: List<FloatArray>
 
         synchronized(trackerLock) {
+            // Expire stale hand skeleton if MediaPipe hasn't received a frame recently
+            if (tIsHandActive && (now - tLastMpResultMs) > 650L) {
+                tIsHandActive = false
+                tHandLandmarksScreen.clear()
+            }
+
             trackState = tTrackState
             markerLabel = tMarkerLabel
             markerX = tMarkerScreenX
@@ -1435,14 +1566,18 @@ class MainActivity : AppCompatActivity() {
             originY = tMarkerOriginScreenY
             slideProgress = tSlideProgress
             handActiveNow = tIsHandActive
-            isHandClear = !tIsHandActive && (now - tLastRoiMotionMs) >= handClearSettleMs
+            isHandClear = !tIsHandActive && (tLastHandSeenMs == 0L || (now - tLastHandSeenMs) >= handClearSettleMs)
 
-            // Auto-release the awaiting-turn gate once the asset has been turned AND hands are clear
             if (tAwaitingTurn && tTurnDetected && isHandClear) {
                 tAwaitingTurn = false
             }
             awaitingTurn = tAwaitingTurn
             turnDetected = tTurnDetected
+            handLandmarksSnapshot = if (tHandLandmarksScreen.isEmpty()) {
+                emptyList()
+            } else {
+                ArrayList(tHandLandmarksScreen)
+            }
         }
 
         // 1. IMU Orientation & Stillness Errors
@@ -1467,7 +1602,6 @@ class MainActivity : AppCompatActivity() {
         val topTiltTol = if (isHolding) 6.5f else 4.8f
         val gyroTol = if (isHolding) 0.16f else 0.09f
 
-        // Stationary mode overrides compulsory IMU yaw orbit check
         val isYawOk = !isSessionLocked || isStationaryMode || abs(yawErrDeg) <= yawTol
         val isPitchRollOk = if (step.isTopOverhead && isSessionLocked) {
             liveDownTiltDeg <= topTiltTol
@@ -1630,9 +1764,11 @@ class MainActivity : AppCompatActivity() {
             !isTooCloseForLens
         }
 
-        // In Stationary Mode: block auto-snap until the asset has been rotated AND hands are clear
+        // In Stationary Mode: require turn completion + real human hands clear via MediaPipe
         val isStationaryGateOk = if (isStationaryMode && !step.isTopOverhead) {
             !awaitingTurn && isHandClear
+        } else if (isStationaryMode && step.isTopOverhead) {
+            isHandClear
         } else {
             true
         }
@@ -1715,6 +1851,7 @@ class MainActivity : AppCompatActivity() {
             awaitingTurn = awaitingTurn,
             handActive = handActiveNow,
             handClear = isHandClear,
+            handLandmarks = handLandmarksSnapshot,
             allReady = isReadyToCapture,
             dwellProgress = snapProgress,
             countdownSec = countdownSec
@@ -1781,7 +1918,7 @@ class MainActivity : AppCompatActivity() {
         setTextIfChanged(valScale, mlSummary)
 
         if (!isSessionLocked) {
-            setTextIfChanged(valDist, if (isStationaryMode) "SPIN: READY" else "YAW: 0° REF")
+            setTextIfChanged(valDist, if (isStationaryMode) (if (handActive) "HAND SEEN" else "SPIN: READY") else "YAW: 0° REF")
             setTextIfChanged(valAlign, "P:${livePitchDeg.roundToInt()}° R:${liveRollDeg.roundToInt()}°")
 
             when {
@@ -1828,11 +1965,11 @@ class MainActivity : AppCompatActivity() {
 
         // Session active
         if (step.isTopOverhead) {
-            setTextIfChanged(valDist, if (isStationaryMode) "SPIN: TOP" else "HDG: ${yawErrDeg.roundToInt()}°")
+            setTextIfChanged(valDist, if (isStationaryMode) (if (handActive) "HAND SEEN" else "SPIN: TOP") else "HDG: ${yawErrDeg.roundToInt()}°")
             setTextIfChanged(valAlign, "DOWN: ${liveDownTiltDeg.roundToInt()}°")
         } else if (isStationaryMode) {
             val spinStatus = when {
-                handActive -> "HAND IN"
+                handActive -> "HAND SEEN"
                 awaitingTurn -> "TURN ~90°"
                 trackState == SurfaceTrackState.TRACKING -> "SLIDE ${(slideProgress * 100).roundToInt()}%"
                 trackState == SurfaceTrackState.SPARSE_TEXTURE -> "SPARSE OK"
@@ -1852,11 +1989,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Line 1: Stationary Turn Guidance vs. Orbit Yaw Guidance
+        // Line 1: Stationary Turn Guidance (MediaPipe Hands) vs. Orbit Yaw Guidance
         if (isStationaryMode && !step.isTopOverhead) {
             when {
                 handActive -> {
-                    setTextIfChanged(distIndicator, "✋ ROTATING ASSET — REMOVE HAND TO SNAP", Color.parseColor("#D2A8FF"))
+                    setTextIfChanged(distIndicator, "✋ HAND DETECTED — TURN ASSET & REMOVE HAND", Color.parseColor("#E3B341"))
                 }
                 awaitingTurn && !turnDetected -> {
                     val cue = when (trackState) {
@@ -1867,14 +2004,19 @@ class MainActivity : AppCompatActivity() {
                     setTextIfChanged(distIndicator, cue, Color.parseColor("#D2A8FF"))
                 }
                 awaitingTurn && turnDetected && !isHandClear -> {
-                    setTextIfChanged(distIndicator, "✓ TURN DETECTED — WAITING FOR HAND CLEAR...", Color.parseColor("#E3B341"))
+                    setTextIfChanged(distIndicator, "✓ TURN DETECTED — SETTLING AFTER HAND CLEAR...", Color.parseColor("#E3B341"))
+                }
+                !isHandClear -> {
+                    setTextIfChanged(distIndicator, "SETTLING AFTER HAND CLEARED...", Color.parseColor("#E3B341"))
                 }
                 else -> {
                     setTextIfChanged(distIndicator, "✓ ${step.id.uppercase(Locale.US)} READY (HANDS CLEAR)", Color.parseColor("#3FB950"))
                 }
             }
         } else {
-            if (isYawOk) {
+            if (isStationaryMode && handActive) {
+                setTextIfChanged(distIndicator, "✋ HAND DETECTED — REMOVE HAND FOR TOP SHOT", Color.parseColor("#E3B341"))
+            } else if (isYawOk) {
                 setTextIfChanged(distIndicator, "✓ ${step.id.uppercase(Locale.US)} ANGLE ALIGNED", Color.parseColor("#3FB950"))
             } else if (step.isTopOverhead) {
                 val dir = if (yawErrDeg > 0f) "ROTATE PHONE RIGHT" else "ROTATE PHONE LEFT"
@@ -1997,8 +2139,6 @@ class MainActivity : AppCompatActivity() {
                                 targetBadge.text = nextStep.label
                                 forceSnapBtn.text = "FORCE SNAP [${nextStep.id.uppercase(Locale.US)}]"
 
-                                // In Stationary Mode, seed the 2D surface-slide marker onto the just-captured face
-                                // and arm the hand-clear turn gate for the next side shot
                                 if (isStationaryMode && !nextStep.isTopOverhead) {
                                     synchronized(trackerLock) {
                                         pendingSeedLabel = "${step.id.uppercase(Locale.US)} ✓"
@@ -2197,7 +2337,7 @@ class MainActivity : AppCompatActivity() {
             }
             val sv = ScrollView(this).apply { addView(tv) }
             AlertDialog.Builder(this)
-                .setTitle("CameraX + Surface-Slide Tracker Diagnostics")
+                .setTitle("CameraX + MediaPipe Hands Diagnostics")
                 .setView(sv)
                 .setPositiveButton("OK", null)
                 .setNeutralButton("Clear") { _, _ -> debugLog.clear() }
@@ -2251,15 +2391,37 @@ class MainActivity : AppCompatActivity() {
         private var sAwaitingTurn = false
         private var sHandActive = false
         private var sHandClear = true
+        private var sHandLandmarks: List<FloatArray> = emptyList()
         private var sAllReady = false
         private var sDwellProgress = 0f
         private var sCountdownSec = 0
+
+        // Standard 21-keypoint MediaPipe hand skeleton connections
+        private val handBones = intArrayOf(
+            0, 1, 1, 2, 2, 3, 3, 4,
+            0, 5, 5, 6, 6, 7, 7, 8,
+            5, 9, 9, 10, 10, 11, 11, 12,
+            9, 13, 13, 14, 14, 15, 15, 16,
+            13, 17, 0, 17, 17, 18, 18, 19, 19, 20
+        )
 
         private val greenColor = Color.parseColor("#3FB950")
         private val goldColor = Color.parseColor("#E3B341")
         private val redColor = Color.parseColor("#F85149")
         private val blueColor = Color.parseColor("#58A6FF")
         private val purpleColor = Color.parseColor("#D2A8FF")
+
+        private val handBonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(190, 227, 179, 65)
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        private val handJointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F2CC60")
+            style = Paint.Style.FILL
+        }
 
         private val bracketGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -2425,6 +2587,7 @@ class MainActivity : AppCompatActivity() {
             awaitingTurn: Boolean,
             handActive: Boolean,
             handClear: Boolean,
+            handLandmarks: List<FloatArray>,
             allReady: Boolean,
             dwellProgress: Float,
             countdownSec: Int
@@ -2466,6 +2629,7 @@ class MainActivity : AppCompatActivity() {
             sAwaitingTurn = awaitingTurn
             sHandActive = handActive
             sHandClear = handClear
+            sHandLandmarks = handLandmarks
             sAllReady = allReady
             sDwellProgress = dwellProgress
             sCountdownSec = countdownSec
@@ -2515,15 +2679,20 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawCircle(bx, by, 8f, bubbleFillPaint)
             }
 
-            // 3. 2D Surface-Slide Captured-Face Badge (Stationary Mode, all shapes)
+            // 3. Live MediaPipe Hand Landmarks Skeleton (visual confirmation of semantic hand detection)
+            if (sStationaryMode && sHandLandmarks.isNotEmpty()) {
+                drawDetectedHands(canvas)
+            }
+
+            // 4. 2D Surface-Slide Captured-Face Badge (Stationary Mode, all shapes)
             if (sSessionLocked && sStationaryMode && !sTopMode && sTrackState != SurfaceTrackState.INACTIVE) {
                 drawSurfaceSlideMarker(canvas, w, h)
             }
 
-            // 4. Live Vertical Distance-Fill & Lens-Focus Meter (Left Edge)
+            // 5. Live Vertical Distance-Fill & Lens-Focus Meter (Left Edge)
             drawDistanceFillMeter(canvas, h, cy)
 
-            // 5. Top Guidance Bar: Turn-Progress Banner (SPIN) or Cardinal Compass Ribbon (ORBIT)
+            // 6. Top Guidance Bar: Turn-Progress Banner (SPIN) or Cardinal Compass Ribbon (ORBIT)
             if (sSessionLocked && !sTopMode) {
                 if (sStationaryMode) {
                     drawStationaryTurnRibbon(canvas, w, h)
@@ -2532,7 +2701,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 6. Gyro Stillness Ring
+            // 7. Gyro Stillness Ring
             val reticleR = 68f
             val shakeExtraR = (1f - sStillnessFrac) * 44f
             stillnessPaint.color = if (sStillOk) {
@@ -2542,7 +2711,7 @@ class MainActivity : AppCompatActivity() {
             }
             canvas.drawCircle(cx, cy, reticleR + shakeExtraR, stillnessPaint)
 
-            // 7. Center Bullseye + Dual-Axis Artificial Horizon (or 2D Top Bubble Level)
+            // 8. Center Bullseye + Dual-Axis Artificial Horizon (or 2D Top Bubble Level)
             reticlePaint.color = if (sAllReady) greenColor else Color.argb(155, 255, 255, 255)
             reticlePaint.strokeWidth = if (sAllReady) 4.5f else 3.0f
             canvas.drawCircle(cx, cy, reticleR, reticlePaint)
@@ -2580,7 +2749,7 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawLine(cx + hdx * innerGap, hy + hdy * innerGap, cx + hdx * outerEnd, hy + hdy * outerEnd, horizonPaint)
             }
 
-            // 8. 3-Second Anti-Blur Countdown Arc & Badge
+            // 9. 3-Second Anti-Blur Countdown Arc & Badge
             if (sCountdownSec > 0 || sDwellProgress > 0.01f) {
                 val arcR = reticleR + 11f
                 dwellArcRect.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
@@ -2604,6 +2773,22 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        private fun drawDetectedHands(canvas: Canvas) {
+            for (pts in sHandLandmarks) {
+                if (pts.size < 42) continue
+                var i = 0
+                while (i < handBones.size) {
+                    val a = handBones[i] * 2
+                    val b = handBones[i + 1] * 2
+                    canvas.drawLine(pts[a], pts[a + 1], pts[b], pts[b + 1], handBonePaint)
+                    i += 2
+                }
+                for (j in 0 until 21) {
+                    canvas.drawCircle(pts[j * 2], pts[j * 2 + 1], 6f, handJointPaint)
+                }
+            }
+        }
+
         private fun drawSurfaceSlideMarker(canvas: Canvas, screenW: Float, screenH: Float) {
             if (sTrackState != SurfaceTrackState.TRACKING && sTrackState != SurfaceTrackState.EDGE_REACHED) return
 
@@ -2611,7 +2796,6 @@ class MainActivity : AppCompatActivity() {
             val my = sMarkerY.coerceIn(screenH * 0.16f, screenH * 0.82f)
             val badgeColor = if (sTrackState == SurfaceTrackState.EDGE_REACHED) greenColor else purpleColor
 
-            // Slide vector trail from capture origin -> live rotated surface position
             val slideDist = hypot(mx - sOriginX, my - sOriginY)
             if (slideDist > 12f) {
                 guideLinePaint.color = Color.argb(175, Color.red(badgeColor), Color.green(badgeColor), Color.blue(badgeColor))
@@ -2620,14 +2804,12 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawCircle(sOriginX, sOriginY, 6f, bubbleFillPaint)
             }
 
-            // Pin dot stuck to the tracked texture patch
             bubbleFillPaint.color = badgeColor
             canvas.drawCircle(mx, my, 10f, bubbleFillPaint)
             reticlePaint.color = Color.WHITE
             reticlePaint.strokeWidth = 2.5f
             canvas.drawCircle(mx, my, 10f, reticlePaint)
 
-            // Floating captured-side pill directly above the tracked surface point
             val label = if (sTrackState == SurfaceTrackState.EDGE_REACHED) "$sMarkerLabel (90°)" else sMarkerLabel
             val pillW = (markerTextPaint.measureText(label) + 32f).coerceAtLeast(126f)
             val pillH = 42f
@@ -2662,7 +2844,6 @@ class MainActivity : AppCompatActivity() {
             badgeBorderPaint.color = accent
             canvas.drawRoundRect(tapeRect, 14f, 14f, badgeBorderPaint)
 
-            // Subtle horizontal slide-progress bar fill inside the ribbon when surface tracker is active
             if (sTrackState == SurfaceTrackState.TRACKING || sTrackState == SurfaceTrackState.EDGE_REACHED) {
                 val fillW = (sSlideProgress.coerceIn(0f, 1f) * tapeW)
                 boxFillPaint.color = Color.argb(55, Color.red(accent), Color.green(accent), Color.blue(accent))
@@ -2673,7 +2854,8 @@ class MainActivity : AppCompatActivity() {
             val text = when {
                 sHandActive -> "✋ HAND IN FRAME — TURN & CLEAR"
                 !sAwaitingTurn && sHandClear -> "✓ STATIONARY READY · HANDS CLEAR"
-                sTrackState == SurfaceTrackState.ROTATED_OUT_OF_VIEW -> "✓ [$sMarkerLabel] PAST EDGE — CLEAR HAND"
+                !sHandClear -> "SETTLING AFTER HAND CLEAR..."
+                sTrackState == SurfaceTrackState.ROTATED_OUT_OF_VIEW -> "✓ [$sMarkerLabel] PAST EDGE — READY"
                 sTrackState == SurfaceTrackState.EDGE_REACHED -> "✓ ~90° REACHED — REMOVE HAND"
                 sTrackState == SurfaceTrackState.SPARSE_TEXTURE -> "SPARSE TEXTURE · TURN ~90° & CLEAR"
                 sTrackState == SurfaceTrackState.TRACKING -> "SLIDE [$sMarkerLabel] TO EDGE (${(sSlideProgress * 100).roundToInt().coerceAtMost(100)}%)"
