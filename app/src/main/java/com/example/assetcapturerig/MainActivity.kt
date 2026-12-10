@@ -1,6 +1,7 @@
 package com.example.assetcapturerig
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -10,6 +11,11 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Bundle
@@ -18,21 +24,28 @@ import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
-import androidx.camera.mlkit.vision.MlKitAnalyzer
-import androidx.camera.view.CameraController
-import androidx.camera.view.LifecycleCameraController
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.objects.DetectedObject
 import com.google.mlkit.vision.objects.ObjectDetection
 import com.google.mlkit.vision.objects.ObjectDetector
@@ -93,19 +106,30 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullPreviewLabel: TextView
     private lateinit var closePreviewBtn: Button
 
-    private val debugLog = StringBuilder("App Initialized (CameraX + ML Kit Object Detection + IMU 5-Shot Rig)\n")
+    private val debugLog = StringBuilder("App Initialized (CameraX + Camera2 Focus Guard + Dual-Axis ML + IMU)\n")
     private var toneGen: ToneGenerator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var ioExecutor: ExecutorService
+    private lateinit var mlExecutor: ExecutorService
 
     // =========================================================
-    // CAMERAX & BUNDLED ML KIT OBJECT DETECTOR
+    // CAMERAX, CAMERA2 FOCUS GUARD & ML KIT DETECTOR
     // =========================================================
-    private var cameraController: LifecycleCameraController? = null
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var boundCamera: Camera? = null
+    private var imageCapture: ImageCapture? = null
     private var objectDetector: ObjectDetector? = null
     private var isCameraReady = false
     private var isTorchEnabled = false
     private var isMlGatingEnabled = true
+
+    // Live Camera2 hardware optical focus telemetry (diopters = 1 / meters)
+    @Volatile private var lensMinFocusDiopters = 0f
+    @Volatile private var isLensFocusCalibrated = false
+    @Volatile private var liveFocusDiopters = 0f
+    @Volatile private var hasLiveFocusDistance = false
+    @Volatile private var liveAfState = CaptureResult.CONTROL_AF_STATE_INACTIVE
+    @Volatile private var hasAfStateCallback = false
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -170,7 +194,6 @@ class MainActivity : AppCompatActivity() {
                     }
                     val topHeading = atan2(topX, topY)
 
-                    // Fallback stillness rate if raw gyroscope sensor is missing
                     if (gyroSensor == null && prevImuTimestampNs > 0L) {
                         val dtSec = ((event.timestamp - prevImuTimestampNs) * 1e-9f).coerceAtLeast(0.005f)
                         val dYaw = abs(normalizeAngleRad(sideHeading - prevHeadingForFallback))
@@ -212,7 +235,7 @@ class MainActivity : AppCompatActivity() {
     private val smoothBox = RectF()
     private var lastDetectionMs = 0L
     private var lastTrackingId: Int? = null
-    private var targetScaleHeightFrac = 0.48f
+    private var targetScaleHeightFrac = 0.54f
     private var hasLockedReferenceScale = false
 
     // =========================================================
@@ -258,14 +281,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         ioExecutor = Executors.newSingleThreadExecutor()
+        mlExecutor = Executors.newSingleThreadExecutor()
 
         rootLayout = findViewById(R.id.rootLayout)
         previewView = findViewById(R.id.previewView)
+        previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
         snapFlash = findViewById(R.id.snapFlash)
 
         targetBadge = findViewById(R.id.targetBadge)
@@ -302,6 +328,21 @@ class MainActivity : AppCompatActivity() {
                 hudBanner.translationY = liftPx
                 hudBanner.alpha = 0.90f
             }
+        }
+
+        // Tap-to-focus on PreviewView
+        previewView.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_UP) {
+                val cam = boundCamera
+                if (cam != null) {
+                    val pt = previewView.meteringPointFactory.createPoint(event.x, event.y)
+                    val action = FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                        .setAutoCancelDuration(4, TimeUnit.SECONDS)
+                        .build()
+                    cam.cameraControl.startFocusAndMetering(action)
+                }
+            }
+            true
         }
 
         try {
@@ -343,7 +384,7 @@ class MainActivity : AppCompatActivity() {
 
         scaleReadout.setOnClickListener {
             if (hasTrackedObject && previewView.height > 0) {
-                targetScaleHeightFrac = (smoothBox.height() / previewView.height.toFloat()).coerceIn(0.22f, 0.78f)
+                targetScaleHeightFrac = (smoothBox.height() / previewView.height.toFloat()).coerceIn(0.20f, 0.74f)
                 hasLockedReferenceScale = true
                 updateCaliperReadout()
                 Toast.makeText(
@@ -352,9 +393,9 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_SHORT
                 ).show()
             } else {
-                targetScaleHeightFrac = 0.48f
+                targetScaleHeightFrac = 0.54f
                 updateCaliperReadout()
-                Toast.makeText(this, "Caliper height reset to 48%", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Caliper height reset to 54%", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -405,18 +446,19 @@ class MainActivity : AppCompatActivity() {
         try {
             sensorManager.unregisterListener(imuListener)
             if (isTorchEnabled) setTorchEnabled(false, showToast = false)
+            cameraProvider?.unbindAll()
             objectDetector?.close()
             objectDetector = null
             ioExecutor.shutdownNow()
+            mlExecutor.shutdownNow()
         } catch (_: Exception) {}
     }
 
     // =========================================================================
-    // SENSOR & CAMERAX + ML KIT PIPELINE INITIALIZATION
+    // SENSOR & CAMERAX + CAMERA2INTEROP + ML KIT PIPELINE INITIALIZATION
     // =========================================================================
     private fun initSensors() {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        // Prefer drift-free gyro+accel fusion (immune to indoor metal/magnet interference)
         orientationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
@@ -426,6 +468,7 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    @OptIn(ExperimentalCamera2Interop::class, ExperimentalGetImage::class)
     private fun startCameraPipeline() {
         val options = ObjectDetectorOptions.Builder()
             .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
@@ -433,62 +476,148 @@ class MainActivity : AppCompatActivity() {
         val detector = ObjectDetection.getClient(options)
         objectDetector = detector
 
-        val controller = LifecycleCameraController(this).apply {
-            cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-            setEnabledUseCases(CameraController.IMAGE_CAPTURE or CameraController.IMAGE_ANALYSIS)
-            imageCaptureMode = ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-            imageCaptureFlashMode = ImageCapture.FLASH_MODE_OFF
-            isTapToFocusEnabled = true
-            isPinchToZoomEnabled = false
-        }
-
+        val providerFuture = ProcessCameraProvider.getInstance(this)
         val mainExecutor = ContextCompat.getMainExecutor(this)
-        val analyzer = MlKitAnalyzer(
-            listOf(detector),
-            ImageAnalysis.COORDINATE_SYSTEM_VIEW_REFERENCED,
-            mainExecutor
-        ) { result ->
-            val objects = result?.getValue(detector)
-            onMlObjectsDetected(objects)
-        }
 
-        controller.setImageAnalysisAnalyzer(mainExecutor, analyzer)
-        controller.bindToLifecycle(this)
-        previewView.controller = controller
-        cameraController = controller
-        isCameraReady = true
-        logDebug("✓ CameraX + ML Kit Object Detection pipeline active")
+        providerFuture.addListener({
+            try {
+                val provider = providerFuture.get()
+                cameraProvider = provider
+
+                // Camera2Interop callback: reads real-time optical focus distance & AF lock state
+                val previewBuilder = Preview.Builder()
+                Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(
+                            session: CameraCaptureSession,
+                            request: CaptureRequest,
+                            result: TotalCaptureResult
+                        ) {
+                            result.get(CaptureResult.CONTROL_AF_STATE)?.let { af ->
+                                liveAfState = af
+                                hasAfStateCallback = true
+                            }
+                            result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { distD ->
+                                if (distD >= 0f) {
+                                    liveFocusDiopters = distD
+                                    if (distD > 0.05f) hasLiveFocusDistance = true
+                                }
+                            }
+                        }
+                    }
+                )
+
+                val preview = previewBuilder.build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
+
+                val capture = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setFlashMode(ImageCapture.FLASH_MODE_OFF)
+                    .build()
+                imageCapture = capture
+
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+
+                analysis.setAnalyzer(mlExecutor) { imageProxy ->
+                    val mediaImage = imageProxy.image
+                    if (mediaImage == null) {
+                        imageProxy.close()
+                        return@setAnalyzer
+                    }
+                    val rotDeg = imageProxy.imageInfo.rotationDegrees
+                    val imgW = if (rotDeg == 90 || rotDeg == 270) imageProxy.height.toFloat() else imageProxy.width.toFloat()
+                    val imgH = if (rotDeg == 90 || rotDeg == 270) imageProxy.width.toFloat() else imageProxy.height.toFloat()
+                    val inputImage = InputImage.fromMediaImage(mediaImage, rotDeg)
+
+                    detector.process(inputImage)
+                        .addOnSuccessListener(mainExecutor) { objects ->
+                            onMlObjectsDetected(objects, imgW, imgH)
+                        }
+                        .addOnCompleteListener {
+                            imageProxy.close()
+                        }
+                }
+
+                provider.unbindAll()
+                val cam = provider.bindToLifecycle(
+                    this,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    capture,
+                    analysis
+                )
+                boundCamera = cam
+                isCameraReady = true
+
+                // Query hardware minimum focus distance (diopters) & calibration status
+                val c2Info = Camera2CameraInfo.from(cam.cameraInfo)
+                val minFocusD = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                val calib = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION)
+                    ?: CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED
+                lensMinFocusDiopters = minFocusD
+                isLensFocusCalibrated = (calib != CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED)
+
+                val minCmStr = if (minFocusD > 0.1f) "${(100f / minFocusD).roundToInt()}cm" else "N/A"
+                logDebug(
+                    "✓ CameraX + Camera2Interop Active | MinFocus: $minCmStr (${String.format(Locale.US, "%.1f", minFocusD)}D, calib=$isLensFocusCalibrated)"
+                )
+            } catch (e: Exception) {
+                Log.e("CameraInit", "Failed to bind CameraX", e)
+                logDebug("❌ CameraX Bind Error: ${e.message}")
+                Toast.makeText(this, "Camera initialization failed", Toast.LENGTH_LONG).show()
+            }
+        }, mainExecutor)
     }
 
-    private fun onMlObjectsDetected(objects: List<DetectedObject>?) {
+    private fun onMlObjectsDetected(objects: List<DetectedObject>?, imgW: Float, imgH: Float) {
         val now = System.currentTimeMillis()
-        val w = previewView.width.toFloat()
-        val h = previewView.height.toFloat()
-        if (objects.isNullOrEmpty() || w <= 0f || h <= 0f) return
+        val viewW = previewView.width.toFloat()
+        val viewH = previewView.height.toFloat()
+        if (objects.isNullOrEmpty() || viewW <= 0f || viewH <= 0f || imgW <= 0f || imgH <= 0f) return
 
-        // Pick the prominent detected foreground object closest to the center crosshair
-        val cx = w * 0.5f
-        val cy = h * 0.5f
-        val best = objects
-            .filter { it.boundingBox.width() >= 36 && it.boundingBox.height() >= 36 }
-            .minByOrNull { obj ->
-                val b = obj.boundingBox
-                val dist = hypot(b.exactCenterX() - cx, b.exactCenterY() - cy)
-                val area = (b.width().toFloat() * b.height().toFloat()) / (w * h)
-                // Prefer prominent central object while ignoring tiny background specks or whole-room boxes
-                if (area > 0.90f) dist + w else dist
-            } ?: return
+        // Map upright ImageAnalysis coordinates -> PreviewView (FILL_CENTER) screen pixels
+        val scale = max(viewW / imgW, viewH / imgH)
+        val offsetX = (viewW - imgW * scale) * 0.5f
+        val offsetY = (viewH - imgH * scale) * 0.5f
 
-        val box = best.boundingBox
-        val sameTrack = (best.trackingId != null && best.trackingId == lastTrackingId)
+        val cx = viewW * 0.5f
+        val cy = viewH * 0.5f
+        var bestRect: RectF? = null
+        var bestTrackId: Int? = null
+        var bestScore = Float.MAX_VALUE
+
+        for (obj in objects) {
+            val b = obj.boundingBox
+            val mapped = RectF(
+                b.left * scale + offsetX,
+                b.top * scale + offsetY,
+                b.right * scale + offsetX,
+                b.bottom * scale + offsetY
+            )
+            if (mapped.width() < 36f || mapped.height() < 36f) continue
+            val areaFrac = (mapped.width() * mapped.height()) / (viewW * viewH)
+            val dist = hypot(mapped.centerX() - cx, mapped.centerY() - cy)
+            val score = if (areaFrac > 0.90f) dist + viewW else dist
+            if (score < bestScore) {
+                bestScore = score
+                bestRect = mapped
+                bestTrackId = obj.trackingId
+            }
+        }
+
+        val mapped = bestRect ?: return
+        val sameTrack = (bestTrackId != null && bestTrackId == lastTrackingId)
         val alpha = if (!hasTrackedObject || !sameTrack || (now - lastDetectionMs) > 450L) 1.0f else 0.35f
 
-        smoothBox.left += alpha * (box.left - smoothBox.left)
-        smoothBox.top += alpha * (box.top - smoothBox.top)
-        smoothBox.right += alpha * (box.right - smoothBox.right)
-        smoothBox.bottom += alpha * (box.bottom - smoothBox.bottom)
+        smoothBox.left += alpha * (mapped.left - smoothBox.left)
+        smoothBox.top += alpha * (mapped.top - smoothBox.top)
+        smoothBox.right += alpha * (mapped.right - smoothBox.right)
+        smoothBox.bottom += alpha * (mapped.bottom - smoothBox.bottom)
 
-        lastTrackingId = best.trackingId
+        lastTrackingId = bestTrackId
         lastDetectionMs = now
         hasTrackedObject = true
     }
@@ -528,7 +657,7 @@ class MainActivity : AppCompatActivity() {
                 updateMlButtonUI()
                 Toast.makeText(
                     this@MainActivity,
-                    if (isMlGatingEnabled) "ML Framing Assist ON" else "ML Bypassed (IMU Angles Only)",
+                    if (isMlGatingEnabled) "ML Framing Assist ON" else "ML Bypassed (IMU + Lens Focus)",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -570,16 +699,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setTorchEnabled(enable: Boolean, showToast: Boolean) {
-        val controller = cameraController
-        if (controller == null || !isCameraReady) {
+        val cam = boundCamera
+        if (cam == null || !isCameraReady) {
             isTorchEnabled = false
             updateTorchButtonUI()
             if (showToast) Toast.makeText(this, "Camera initializing...", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val hasFlash = controller.cameraInfo?.hasFlashUnit() ?: true
-        if (enable && !hasFlash) {
+        if (enable && !cam.cameraInfo.hasFlashUnit()) {
             isTorchEnabled = false
             updateTorchButtonUI()
             if (showToast) Toast.makeText(this, "Flashlight unavailable on this device", Toast.LENGTH_SHORT).show()
@@ -587,7 +715,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         try {
-            controller.enableTorch(enable)
+            cam.cameraControl.enableTorch(enable)
             isTorchEnabled = enable
             updateTorchButtonUI()
             logDebug("✓ CameraX Torch ${if (enable) "ON" else "OFF"}")
@@ -648,7 +776,7 @@ class MainActivity : AppCompatActivity() {
         lastHudCountdownSec = 0
 
         if (hasTrackedObject && previewView.height > 0) {
-            targetScaleHeightFrac = (smoothBox.height() / previewView.height.toFloat()).coerceIn(0.22f, 0.78f)
+            targetScaleHeightFrac = (smoothBox.height() / previewView.height.toFloat()).coerceIn(0.20f, 0.74f)
             hasLockedReferenceScale = true
         } else {
             hasLockedReferenceScale = false
@@ -669,7 +797,7 @@ class MainActivity : AppCompatActivity() {
             "✓ Front 0° Locked | Heading: ${Math.toDegrees(frontHeadingRad.toDouble()).roundToInt()}° " +
                 "| RefScale: ${(targetScaleHeightFrac * 100).roundToInt()}% (locked=$hasLockedReferenceScale)"
         )
-        Toast.makeText(this, "Front 0° locked — hold steady to auto-capture", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Front 0° locked — move into green fill zone & hold steady", Toast.LENGTH_SHORT).show()
 
         try {
             toneGen?.startTone(ToneGenerator.TONE_PROP_ACK, 130)
@@ -706,7 +834,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun adjustCaliperHeight(deltaFrac: Float) {
-        targetScaleHeightFrac = (targetScaleHeightFrac + deltaFrac).coerceIn(0.20f, 0.80f)
+        targetScaleHeightFrac = (targetScaleHeightFrac + deltaFrac).coerceIn(0.20f, 0.74f)
         hasLockedReferenceScale = true
         alignStartTime = null
         lastCountdownBeepSec = 0
@@ -740,7 +868,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 60 FPS IMU + ML KIT ALIGNMENT EVALUATION & COUNTDOWN LOOP
+    // 60 FPS IMU + DUAL-AXIS CLOSE-UP FILL + CAMERA2 FOCUS-LIMIT ENGINE
     // =========================================================================
     private fun normalizeAngleRad(rad: Float): Float {
         var a = rad
@@ -773,8 +901,7 @@ class MainActivity : AppCompatActivity() {
         val step = sequence[stepIdx]
         val isComplete = isSessionLocked && currentStepIdx >= sequence.size
 
-        // 1. IMU Orientation Errors
-        // Stepping right around the object rotates camera look vector CCW -> orbitAngle = frontHeading - currentHeading
+        // 1. IMU Orientation & Stillness Errors
         val currentOrbitDeg = if (isSessionLocked) {
             val raw = Math.toDegrees(normalizeAngleRad(frontHeadingRad - liveSideHeadingRad).toDouble()).toFloat()
             ((raw % 360f) + 360f) % 360f
@@ -804,19 +931,60 @@ class MainActivity : AppCompatActivity() {
         }
         val isStill = smoothGyroRadPerSec <= gyroTol
 
-        // 2. ML Kit Object Framing Checks (Centered, Unclipped, Matched Scale)
+        // 2. Camera2 Optical Focus Distance & AF-Sharpness Gate
+        val af = liveAfState
+        val isAfDefiniteFail = hasAfStateCallback && (
+            af == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED ||
+                af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+            )
+        val isAfScanning = hasAfStateCallback && (
+            af == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN ||
+                af == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
+            )
+        // While holding countdown, tolerate brief passive re-scans; block definite unfocused states
+        val isAfSharp = !isAfDefiniteFail && (isHolding || !isAfScanning)
+
+        val hasOpticalLimit = lensMinFocusDiopters > 0.5f && hasLiveFocusDistance
+        val focusDiopterRatio = if (hasOpticalLimit) {
+            (liveFocusDiopters / lensMinFocusDiopters).coerceIn(0f, 1.25f)
+        } else {
+            0f
+        }
+        // Optical macro stop: stops pushing tiny assets closer once at 84% of physical lens limit
+        val isAtOpticalFloor = hasOpticalLimit && focusDiopterRatio >= 0.84f
+        val isTooCloseForLens = hasOpticalLimit && (
+            (focusDiopterRatio >= 0.95f && !isAfSharp) || focusDiopterRatio >= 0.985f
+            )
+
+        val focusLabel = when {
+            isTooCloseForLens -> "LENS LIM!"
+            isAtOpticalFloor -> "MACRO MAX"
+            hasLiveFocusDistance && liveFocusDiopters > 0.25f -> {
+                val cm = (100f / liveFocusDiopters).roundToInt().coerceIn(5, 300)
+                if (isLensFocusCalibrated) "${cm}cm" else "~${cm}cm"
+            }
+            else -> if (isAfSharp) "AF LOCK" else "AF SCAN"
+        }
+
+        // 3. Dynamic Dual-Axis Close-Up Fill & Matched-Scale Caliper Check
         val cx = w * 0.5f
         val cy = h * 0.5f
         var boxUnclipped = false
         var boxCentered = false
-        var boxScaleOk = true
-        var scaleHint = ""
         var boxState = BoxVisualState.SEARCHING
+        var distState = DistanceState.SEARCHING
+        var distHint = ""
+        var dominantFill = 0f
+        var fillZoneMin = 0.68f
+        var fillZoneMax = 1.00f
+        var limitingAxisTag = "W/H"
+
+        val useCaliperMatchMode = isSessionLocked && !step.isTopOverhead && currentStepIdx > 0 && hasLockedReferenceScale
 
         if (hasTrackedObject) {
-            val marginX = w * 0.025f
-            val marginTop = h * 0.09f
-            val marginBottom = h * 0.88f
+            val marginX = w * 0.03f
+            val marginTop = h * 0.095f
+            val marginBottom = h * 0.875f
             boxUnclipped = smoothBox.left >= marginX &&
                 smoothBox.right <= (w - marginX) &&
                 smoothBox.top >= marginTop &&
@@ -827,28 +995,104 @@ class MainActivity : AppCompatActivity() {
             boxCentered = abs(smoothBox.centerX() - cx) <= centerTolX &&
                 abs(smoothBox.centerY() - cy) <= centerTolY
 
-            // Enforce matched vertical framing scale on Shots 2..4 (Right, Back, Left)
-            if (isSessionLocked && !step.isTopOverhead && currentStepIdx > 0 && hasLockedReferenceScale) {
-                val curHFrac = smoothBox.height() / h
-                val ratio = curHFrac / targetScaleHeightFrac.coerceAtLeast(0.15f)
-                val lowBound = if (isHolding) 0.72f else 0.78f
-                val highBound = if (isHolding) 1.32f else 1.24f
-                boxScaleOk = ratio in lowBound..highBound
-                if (ratio < lowBound) scaleHint = "STEP CLOSER TO MATCH CALIPERS"
-                else if (ratio > highBound) scaleHint = "STEP BACK TO MATCH CALIPERS"
+            // Normalized fill against usable portrait safe-frame (82% width, 68% height)
+            val fillW = smoothBox.width() / w
+            val fillH = smoothBox.height() / h
+            val normW = fillW / 0.82f
+            val normH = fillH / 0.68f
+            dominantFill = max(normW, normH)
+            limitingAxisTag = if (normW >= normH) "W" else "H"
+
+            if (useCaliperMatchMode) {
+                val targetH = targetScaleHeightFrac.coerceIn(0.20f, 0.74f)
+                val ratio = fillH / targetH
+                val lowR = if (isHolding) 0.74f else 0.80f
+                val highR = if (isHolding) 1.30f else 1.22f
+                val maxSideFillW = if (isHolding) 1.06f else 1.00f
+
+                // Map caliper ratio into the HUD bar (1.0 = exact caliper match = 0.84 on gauge)
+                fillZoneMin = 0.67f
+                fillZoneMax = 1.02f
+                dominantFill = (ratio * 0.84f).coerceIn(0f, 1.35f)
+                limitingAxisTag = if (normW > maxSideFillW) "W" else "CAL"
+
+                distState = when {
+                    isTooCloseForLens -> {
+                        distHint = "⚠️ TOO CLOSE FOR LENS FOCUS — STEP BACK"
+                        DistanceState.TOO_CLOSE
+                    }
+                    !boxUnclipped || normW > maxSideFillW -> {
+                        distHint = "⚠️ SIDE TOO WIDE / CLIPPING — STEP BACK"
+                        DistanceState.TOO_CLOSE
+                    }
+                    ratio > highR -> {
+                        distHint = "STEP BACK TO MATCH CALIPERS"
+                        DistanceState.TOO_CLOSE
+                    }
+                    ratio < lowR && !isAtOpticalFloor -> {
+                        distHint = "STEP CLOSER TO MATCH CALIPERS"
+                        DistanceState.TOO_FAR
+                    }
+                    isAtOpticalFloor && ratio < lowR -> {
+                        distHint = "✓ MAX MACRO FOCUS REACHED"
+                        DistanceState.OPTICAL_FLOOR
+                    }
+                    else -> {
+                        distHint = "✓ MATCHED SCALE DISTANCE"
+                        DistanceState.OPTIMAL
+                    }
+                }
+            } else {
+                // Close-up dynamic dual-axis mode (Pre-lock, Shot 1 FRONT, Shot 5 TOP)
+                val minCloseFill = if (isHolding) 0.60f else 0.68f
+                val maxCloseFill = if (isHolding) 1.06f else 1.00f
+                fillZoneMin = 0.68f
+                fillZoneMax = 1.00f
+
+                distState = when {
+                    isTooCloseForLens -> {
+                        distHint = "⚠️ TOO CLOSE FOR LENS FOCUS — STEP BACK"
+                        DistanceState.TOO_CLOSE
+                    }
+                    !boxUnclipped || dominantFill > maxCloseFill -> {
+                        distHint = "⚠️ TOO CLOSE (${limitingAxisTag}-CLIP) — STEP BACK"
+                        DistanceState.TOO_CLOSE
+                    }
+                    dominantFill < minCloseFill && !isAtOpticalFloor -> {
+                        distHint = "MOVE CLOSER FOR MAX DETAIL (${(dominantFill * 100).roundToInt()}%)"
+                        DistanceState.TOO_FAR
+                    }
+                    isAtOpticalFloor -> {
+                        distHint = "✓ MAX SHARP MACRO DISTANCE"
+                        DistanceState.OPTICAL_FLOOR
+                    }
+                    else -> {
+                        distHint = "✓ OPTIMAL CLOSE-UP (${limitingAxisTag}-FIT)"
+                        DistanceState.OPTIMAL
+                    }
+                }
             }
 
             boxState = when {
-                boxUnclipped && boxCentered && boxScaleOk -> BoxVisualState.LOCKED
+                distState == DistanceState.TOO_CLOSE -> BoxVisualState.TOO_CLOSE
+                (distState == DistanceState.OPTIMAL || distState == DistanceState.OPTICAL_FLOOR) && boxCentered -> BoxVisualState.LOCKED
                 else -> BoxVisualState.ADJUST
             }
+        } else if (isTooCloseForLens) {
+            distState = DistanceState.TOO_CLOSE
+            distHint = "⚠️ TOO CLOSE FOR LENS FOCUS — STEP BACK"
         }
 
-        val isMlReady = !isMlGatingEnabled || (hasTrackedObject && boxUnclipped && boxCentered && boxScaleOk)
+        val isDistanceOk = (distState == DistanceState.OPTIMAL || distState == DistanceState.OPTICAL_FLOOR)
+        val isMlReady = if (isMlGatingEnabled) {
+            hasTrackedObject && boxUnclipped && boxCentered && isDistanceOk
+        } else {
+            !isTooCloseForLens
+        }
         val isReadyToCapture = isSessionLocked && !isComplete && hasImuFix &&
-            isYawOk && isPitchRollOk && isStill && isMlReady
+            isYawOk && isPitchRollOk && isStill && isAfSharp && isMlReady
 
-        // 3. 3-Second Anti-Blur Auto-Capture Countdown
+        // 4. 3-Second Anti-Blur Auto-Capture Countdown
         var snapProgress = 0f
         var countdownSec = 0
 
@@ -883,7 +1127,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 4. Push snapshot to 60 FPS Canvas HUD
+        // 5. Push snapshot to 60 FPS Canvas HUD
         val stillnessFrac = (1f - (smoothGyroRadPerSec / 0.45f)).coerceIn(0f, 1f)
         hudOverlay.updateHudState(
             sessionLocked = isSessionLocked,
@@ -905,12 +1149,19 @@ class MainActivity : AppCompatActivity() {
             boxState = boxState,
             showCalipers = isSessionLocked && !isComplete && !step.isTopOverhead,
             caliperFrac = targetScaleHeightFrac,
+            dominantFill = dominantFill,
+            fillZoneMin = fillZoneMin,
+            fillZoneMax = fillZoneMax,
+            distState = distState,
+            limitingAxis = limitingAxisTag,
+            focusLabel = focusLabel,
+            afSharp = isAfSharp,
             allReady = isReadyToCapture,
             dwellProgress = snapProgress,
             countdownSec = countdownSec
         )
 
-        // 5. Update Text Telemetry at 10 Hz (or immediately on countdown tick)
+        // 6. Update Text Telemetry at 10 Hz (or immediately on countdown tick)
         if ((now - lastHudUpdateMs) >= 100L || countdownSec != lastHudCountdownSec) {
             lastHudUpdateMs = now
             lastHudCountdownSec = countdownSec
@@ -921,10 +1172,12 @@ class MainActivity : AppCompatActivity() {
                 isYawOk = isYawOk,
                 isPitchRollOk = isPitchRollOk,
                 isStill = isStill,
-                boxUnclipped = boxUnclipped,
+                isAfSharp = isAfSharp,
                 boxCentered = boxCentered,
-                boxScaleOk = boxScaleOk,
-                scaleHint = scaleHint,
+                distState = distState,
+                distHint = distHint,
+                dominantFill = dominantFill,
+                focusLabel = focusLabel,
                 countdownSec = countdownSec
             )
         }
@@ -937,18 +1190,20 @@ class MainActivity : AppCompatActivity() {
         isYawOk: Boolean,
         isPitchRollOk: Boolean,
         isStill: Boolean,
-        boxUnclipped: Boolean,
+        isAfSharp: Boolean,
         boxCentered: Boolean,
-        boxScaleOk: Boolean,
-        scaleHint: String,
+        distState: DistanceState,
+        distHint: String,
+        dominantFill: Float,
+        focusLabel: String,
         countdownSec: Int
     ) {
         if (isComplete) return
 
         val mlSummary = when {
-            !isMlGatingEnabled -> "ML: BYPASS"
+            !isMlGatingEnabled -> "LENS: $focusLabel"
             !hasTrackedObject -> "ML: SEARCH"
-            else -> "ML: ${((smoothBox.height() / previewView.height.coerceAtLeast(1)) * 100).roundToInt()}% H"
+            else -> "FILL:${(dominantFill * 100).roundToInt()}% $focusLabel"
         }
         setTextIfChanged(valScale, mlSummary)
 
@@ -969,15 +1224,27 @@ class MainActivity : AppCompatActivity() {
                     setTextIfChanged(distIndicator, "AIM AT ASSET TO LOCK TARGET BRACKETS", Color.parseColor("#58A6FF"))
                     setTextIfChanged(normalIndicator, "OR TAP ML: ON TO BYPASS ON CLEAR GLASS", Color.parseColor("#8B949E"))
                 }
+                distState == DistanceState.TOO_CLOSE -> {
+                    setTextIfChanged(distIndicator, distHint, Color.parseColor("#F85149"))
+                    setTextIfChanged(normalIndicator, "KEEP FULL ASSET UNCLIPPED & SHARP", Color.parseColor("#E3B341"))
+                }
+                distState == DistanceState.TOO_FAR && isMlGatingEnabled -> {
+                    setTextIfChanged(distIndicator, distHint, Color.parseColor("#E3B341"))
+                    setTextIfChanged(normalIndicator, "FILL GREEN ZONE ON LEFT BAR", Color.parseColor("#58A6FF"))
+                }
                 else -> {
-                    setTextIfChanged(distIndicator, "✓ FRONT FRAMED & UPRIGHT LEVEL", Color.parseColor("#3FB950"))
+                    setTextIfChanged(distIndicator, if (distHint.isNotEmpty()) distHint else "✓ FRONT FRAMED & UPRIGHT LEVEL", Color.parseColor("#3FB950"))
                     setTextIfChanged(normalIndicator, "TAP LOCK FRONT (0°) & START BELOW", Color.parseColor("#3FB950"))
                 }
             }
             setTextIfChanged(
                 centerIndicator,
-                if (isStill) "✓ PHONE STEADY" else "REST OR STEADY PHONE TO REDUCE SHAKE",
-                Color.parseColor(if (isStill) "#3FB950" else "#8B949E")
+                when {
+                    !isAfSharp -> "FOCUSING LENS — HOLD STEADY..."
+                    isStill -> "✓ SHARP & STEADY ($focusLabel)"
+                    else -> "STEADY PHONE TO REDUCE SHAKE"
+                },
+                Color.parseColor(if (isAfSharp && isStill) "#3FB950" else "#8B949E")
             )
             return
         }
@@ -992,9 +1259,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (countdownSec > 0) {
-            setTextIfChanged(distIndicator, "✓ ALL AXES LOCKED — HOLD STEADY (${countdownSec}s)", Color.parseColor("#3FB950"))
+            setTextIfChanged(distIndicator, "✓ ALL AXES & FOCUS LOCKED — HOLD (${countdownSec}s)", Color.parseColor("#3FB950"))
             setTextIfChanged(normalIndicator, "CAPTURING FULL-RES SHARP PLATE IN $countdownSec...", Color.parseColor("#3FB950"))
-            setTextIfChanged(centerIndicator, "DO NOT MOVE PHONE", Color.parseColor("#3FB950"))
+            setTextIfChanged(centerIndicator, "DO NOT MOVE PHONE ($focusLabel)", Color.parseColor("#3FB950"))
             return
         }
 
@@ -1022,50 +1289,53 @@ class MainActivity : AppCompatActivity() {
             setTextIfChanged(normalIndicator, "LEVEL PHONE UPRIGHT (P:${livePitchDeg.roundToInt()}° R:${liveRollDeg.roundToInt()}°)", Color.parseColor("#E3B341"))
         }
 
-        // Line 3: ML Framing + Stillness
+        // Line 3: Dual-Axis Distance-Fill + Focus + Stillness
         when {
+            distState == DistanceState.TOO_CLOSE -> {
+                setTextIfChanged(centerIndicator, distHint, Color.parseColor("#F85149"))
+            }
             isMlGatingEnabled && !hasTrackedObject -> {
                 setTextIfChanged(centerIndicator, "SEARCHING FOR ASSET (OR TOGGLE ML: BYPASS)", Color.parseColor("#E3B341"))
             }
-            isMlGatingEnabled && !boxUnclipped -> {
-                setTextIfChanged(centerIndicator, "⚠️ ASSET CLIPPING EDGE — STEP SLIGHTLY BACK", Color.parseColor("#F85149"))
+            isMlGatingEnabled && distState == DistanceState.TOO_FAR -> {
+                setTextIfChanged(centerIndicator, distHint, Color.parseColor("#E3B341"))
             }
             isMlGatingEnabled && !boxCentered -> {
                 setTextIfChanged(centerIndicator, "SLIDE PHONE TO CENTER ASSET ON CROSSHAIR", Color.parseColor("#58A6FF"))
             }
-            isMlGatingEnabled && !boxScaleOk -> {
-                setTextIfChanged(centerIndicator, scaleHint, Color.parseColor("#E3B341"))
+            !isAfSharp -> {
+                setTextIfChanged(centerIndicator, "WAITING FOR SHARP AUTOFOCUS LOCK...", Color.parseColor("#E3B341"))
             }
             !isStill -> {
                 setTextIfChanged(centerIndicator, "HOLD PHONE STILL TO START 3s COUNTDOWN", Color.parseColor("#E3B341"))
             }
             else -> {
-                setTextIfChanged(centerIndicator, "✓ FRAMED & STEADY", Color.parseColor("#3FB950"))
+                setTextIfChanged(centerIndicator, if (distHint.isNotEmpty()) distHint else "✓ SHARP & STEADY", Color.parseColor("#3FB950"))
             }
         }
     }
 
     // =========================================================================
-    // FULL-RESOLUTION UPRIGHT CAMERAX IMAGE CAPTURE (NO SIDEWAYS EXIF BUGS)
+    // FULL-RESOLUTION UPRIGHT CAMERAX IMAGE CAPTURE
     // =========================================================================
     private fun triggerHighResCapture() {
-        val controller = cameraController ?: return
+        val capture = imageCapture ?: return
         if (isCapturing || currentStepIdx >= sequence.size) return
         isCapturing = true
 
         val snappedIdx = currentStepIdx
         val step = sequence[snappedIdx]
 
-        // Lock Shot 1's ML height as the matched-scale reference for Shots 2..4
-        if (snappedIdx == 0 && hasTrackedObject && previewView.height > 0 && !hasLockedReferenceScale) {
-            targetScaleHeightFrac = (smoothBox.height() / previewView.height.toFloat()).coerceIn(0.22f, 0.78f)
+        // Lock Shot 1's actual close-up height as the matched-scale caliper for Shots 2..4
+        if (snappedIdx == 0 && hasTrackedObject && previewView.height > 0) {
+            targetScaleHeightFrac = (smoothBox.height() / previewView.height.toFloat()).coerceIn(0.20f, 0.74f)
             hasLockedReferenceScale = true
             updateCaliperReadout()
         }
 
         playSnapFeedback()
 
-        controller.takePicture(
+        capture.takePicture(
             ioExecutor,
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
@@ -1078,7 +1348,6 @@ class MainActivity : AppCompatActivity() {
                         val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                             ?: throw IllegalStateException("Failed to decode captured JPEG")
 
-                        // Bake upright orientation + cap max edge at 1920px for crisp, fast Modal upload
                         val uprightBmp = bakeUprightAndScale(rawBmp, rotDeg, 1920)
                         if (uprightBmp !== rawBmp) rawBmp.recycle()
 
@@ -1103,7 +1372,7 @@ class MainActivity : AppCompatActivity() {
                             lastHudCountdownSec = 0
                             updateChecklistUI()
 
-                            logDebug("✓ Captured ${step.id} (${file.length() / 1024} KB, rot=${rotDeg}°)")
+                            logDebug("✓ Captured ${step.id} (${file.length() / 1024} KB, rot=${rotDeg}°, focus=${String.format(Locale.US, "%.1f", liveFocusDiopters)}D)")
 
                             if (currentStepIdx >= sequence.size) {
                                 targetBadge.text = "✓ ALL ${sequence.size} PLATES STORED LOCALLY"
@@ -1307,7 +1576,7 @@ class MainActivity : AppCompatActivity() {
             }
             val sv = ScrollView(this).apply { addView(tv) }
             AlertDialog.Builder(this)
-                .setTitle("CameraX + ML Kit + IMU Diagnostics")
+                .setTitle("CameraX + Focus Guard + ML Diagnostics")
                 .setView(sv)
                 .setPositiveButton("OK", null)
                 .setNeutralButton("Clear") { _, _ -> debugLog.clear() }
@@ -1317,10 +1586,11 @@ class MainActivity : AppCompatActivity() {
 
     // =========================================================================
     // 60 FPS VISUAL GUIDANCE OVERLAY
-    // (ML Corner Brackets, Center-Pull Sightline, Calipers, Compass Tape,
+    // (ML Corner Brackets, Live Distance-Fill Meter, Calipers, Compass Tape,
     //  Dual-Axis Artificial Horizon / Top Bubble Level, Stillness & 3s Arc)
     // =========================================================================
-    enum class BoxVisualState { SEARCHING, ADJUST, LOCKED }
+    enum class BoxVisualState { SEARCHING, ADJUST, TOO_CLOSE, LOCKED }
+    enum class DistanceState { SEARCHING, TOO_FAR, OPTIMAL, OPTICAL_FLOOR, TOO_CLOSE }
 
     inner class CaptureHudOverlayView(context: Context) : View(context) {
 
@@ -1342,7 +1612,14 @@ class MainActivity : AppCompatActivity() {
         private val sBox = RectF()
         private var sBoxState = BoxVisualState.SEARCHING
         private var sShowCalipers = false
-        private var sCaliperFrac = 0.48f
+        private var sCaliperFrac = 0.54f
+        private var sDominantFill = 0f
+        private var sFillZoneMin = 0.68f
+        private var sFillZoneMax = 1.00f
+        private var sDistState = DistanceState.SEARCHING
+        private var sLimitingAxis = "W/H"
+        private var sFocusLabel = "AF"
+        private var sAfSharp = true
         private var sAllReady = false
         private var sDwellProgress = 0f
         private var sCountdownSec = 0
@@ -1386,6 +1663,13 @@ class MainActivity : AppCompatActivity() {
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.RIGHT
+        }
+
+        private val meterLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
         }
 
         private val reticlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1460,6 +1744,9 @@ class MainActivity : AppCompatActivity() {
         private val dwellArcRect = RectF()
         private val badgeRect = RectF()
         private val tapeRect = RectF()
+        private val meterTrackRect = RectF()
+        private val meterZoneRect = RectF()
+        private val meterFillRect = RectF()
 
         fun updateHudState(
             sessionLocked: Boolean,
@@ -1481,6 +1768,13 @@ class MainActivity : AppCompatActivity() {
             boxState: BoxVisualState,
             showCalipers: Boolean,
             caliperFrac: Float,
+            dominantFill: Float,
+            fillZoneMin: Float,
+            fillZoneMax: Float,
+            distState: DistanceState,
+            limitingAxis: String,
+            focusLabel: String,
+            afSharp: Boolean,
             allReady: Boolean,
             dwellProgress: Float,
             countdownSec: Int
@@ -1504,6 +1798,13 @@ class MainActivity : AppCompatActivity() {
             sBoxState = boxState
             sShowCalipers = showCalipers
             sCaliperFrac = caliperFrac
+            sDominantFill = dominantFill
+            sFillZoneMin = fillZoneMin
+            sFillZoneMax = fillZoneMax
+            sDistState = distState
+            sLimitingAxis = limitingAxis
+            sFocusLabel = focusLabel
+            sAfSharp = afSharp
             sAllReady = allReady
             sDwellProgress = dwellProgress
             sCountdownSec = countdownSec
@@ -1523,8 +1824,8 @@ class MainActivity : AppCompatActivity() {
                 val halfH = (h * sCaliperFrac) * 0.5f
                 val topY = (cy - halfH).coerceAtLeast(h * 0.14f)
                 val botY = (cy + halfH).coerceAtMost(h * 0.84f)
-                val leftX = w * 0.12f
-                val rightX = w * 0.88f
+                val leftX = w * 0.16f
+                val rightX = w * 0.90f
 
                 canvas.drawLine(leftX, topY, rightX, topY, caliperPaint)
                 canvas.drawLine(leftX, botY, rightX, botY, caliperPaint)
@@ -1536,12 +1837,12 @@ class MainActivity : AppCompatActivity() {
             if (sHasBox) {
                 val color = when {
                     !isMlGatingEnabled -> Color.argb(110, 180, 195, 210)
+                    sBoxState == BoxVisualState.TOO_CLOSE -> redColor
                     sBoxState == BoxVisualState.LOCKED -> greenColor
                     else -> goldColor
                 }
                 drawCornerBrackets(canvas, sBox, color)
 
-                // Center-pull guide vector from tracked object center -> screen crosshair
                 val bx = sBox.centerX()
                 val by = sBox.centerY()
                 val dist = hypot(bx - cx, by - cy)
@@ -1553,12 +1854,15 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawCircle(bx, by, 8f, bubbleFillPaint)
             }
 
-            // 3. Sliding Cardinal Compass Ribbon (Top Center, active once Front 0° is locked)
+            // 3. Live Vertical Distance-Fill & Lens-Focus Meter (Left Edge)
+            drawDistanceFillMeter(canvas, h, cy)
+
+            // 4. Sliding Cardinal Compass Ribbon (Top Center, active once Front 0° is locked)
             if (sSessionLocked && !sTopMode) {
                 drawCardinalCompassTape(canvas, w, h)
             }
 
-            // 4. Gyro Stillness Ring (contracts smoothly onto crosshair as phone steadies)
+            // 5. Gyro Stillness Ring
             val reticleR = 68f
             val shakeExtraR = (1f - sStillnessFrac) * 44f
             stillnessPaint.color = if (sStillOk) {
@@ -1568,13 +1872,12 @@ class MainActivity : AppCompatActivity() {
             }
             canvas.drawCircle(cx, cy, reticleR + shakeExtraR, stillnessPaint)
 
-            // 5. Center Bullseye + Dual-Axis Artificial Horizon (or 2D Top Bubble Level)
+            // 6. Center Bullseye + Dual-Axis Artificial Horizon (or 2D Top Bubble Level)
             reticlePaint.color = if (sAllReady) greenColor else Color.argb(155, 255, 255, 255)
             reticlePaint.strokeWidth = if (sAllReady) 4.5f else 3.0f
             canvas.drawCircle(cx, cy, reticleR, reticlePaint)
 
             if (sTopMode) {
-                // Spirit-level bubble bullseye for straight-down -90° overhead capture
                 canvas.drawCircle(cx, cy, 18f, reticlePaint)
                 val maxBubbleShift = reticleR - 14f
                 val bx = cx + (sUpScreenX * 2.2f).coerceIn(-1f, 1f) * maxBubbleShift
@@ -1582,19 +1885,16 @@ class MainActivity : AppCompatActivity() {
                 bubbleFillPaint.color = if (sLevelOk) greenColor else goldColor
                 canvas.drawCircle(bx, by, 14f, bubbleFillPaint)
 
-                // Heading alignment tick at top of bullseye
                 val hdgRad = Math.toRadians(sYawErrDeg.toDouble()).toFloat()
                 val tx = cx + sin(hdgRad) * (reticleR + 14f)
                 val ty = cy - cos(hdgRad) * (reticleR + 14f)
                 bubbleFillPaint.color = if (sYawOk) greenColor else redColor
                 canvas.drawCircle(tx, ty, 8f, bubbleFillPaint)
             } else {
-                // Fixed horizontal reference notches outside the reticle
                 canvas.drawLine(cx - reticleR - 22f, cy, cx - reticleR - 6f, cy, reticlePaint)
                 canvas.drawLine(cx + reticleR + 6f, cy, cx + reticleR + 22f, cy, reticlePaint)
                 canvas.drawCircle(cx, cy, 7f, reticlePaint)
 
-                // Artificial horizon wings shift vertically with Pitch and tilt with Roll
                 val hLen = hypot(sUpScreenY, sUpScreenX).coerceAtLeast(1e-4f)
                 val hdx = sUpScreenY / hLen
                 val hdy = sUpScreenX / hLen
@@ -1608,7 +1908,7 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawLine(cx + hdx * innerGap, hy + hdy * innerGap, cx + hdx * outerEnd, hy + hdy * outerEnd, horizonPaint)
             }
 
-            // 6. 3-Second Anti-Blur Countdown Arc & Badge
+            // 7. 3-Second Anti-Blur Countdown Arc & Badge
             if (sCountdownSec > 0 || sDwellProgress > 0.01f) {
                 val arcR = reticleR + 11f
                 dwellArcRect.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
@@ -1632,6 +1932,64 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        private fun drawDistanceFillMeter(canvas: Canvas, screenH: Float, cy: Float) {
+            val barH = (screenH * 0.24f).coerceIn(220f, 360f)
+            val barW = 18f
+            val centerX = 48f
+            val top = cy - barH * 0.5f
+            val bottom = cy + barH * 0.5f
+            val maxGaugeScale = 1.25f
+
+            // Dark pill container behind the gauge
+            badgeRect.set(centerX - 36f, top - 44f, centerX + 36f, bottom + 56f)
+            canvas.drawRoundRect(badgeRect, 14f, 14f, tapeBgPaint)
+
+            // Track
+            meterTrackRect.set(centerX - barW * 0.5f, top, centerX + barW * 0.5f, bottom)
+            boxFillPaint.color = Color.argb(120, 48, 54, 61)
+            canvas.drawRoundRect(meterTrackRect, 9f, 9f, boxFillPaint)
+
+            // Green sweet-spot window (0.68..1.00 normalized fill)
+            val zoneTopY = bottom - (sFillZoneMax / maxGaugeScale).coerceIn(0f, 1f) * barH
+            val zoneBotY = bottom - (sFillZoneMin / maxGaugeScale).coerceIn(0f, 1f) * barH
+            meterZoneRect.set(meterTrackRect.left, zoneTopY, meterTrackRect.right, zoneBotY)
+            boxFillPaint.color = Color.argb(95, 63, 185, 80)
+            canvas.drawRect(meterZoneRect, boxFillPaint)
+
+            // Live fill level
+            val fillColor = when (sDistState) {
+                DistanceState.OPTIMAL, DistanceState.OPTICAL_FLOOR -> greenColor
+                DistanceState.TOO_CLOSE -> redColor
+                DistanceState.TOO_FAR -> goldColor
+                DistanceState.SEARCHING -> blueColor
+            }
+            val clampedFill = (sDominantFill / maxGaugeScale).coerceIn(0f, 1f)
+            val fillY = bottom - clampedFill * barH
+            if (sHasBox) {
+                meterFillRect.set(meterTrackRect.left, fillY, meterTrackRect.right, bottom)
+                boxFillPaint.color = fillColor
+                canvas.drawRoundRect(meterFillRect, 9f, 9f, boxFillPaint)
+
+                // Horizontal marker notch across the live level
+                horizonPaint.color = Color.WHITE
+                canvas.drawLine(meterTrackRect.left - 7f, fillY, meterTrackRect.right + 7f, fillY, horizonPaint)
+            }
+
+            // Top label: limiting axis & fill percentage
+            meterLabelPaint.color = fillColor
+            val topTxt = if (sHasBox) "${sLimitingAxis} ${(sDominantFill * 100f).roundToInt()}%" else "FILL"
+            canvas.drawText(topTxt, centerX, top - 16f, meterLabelPaint)
+
+            // Bottom label: optical lens distance + AF sharpness indicator dot
+            meterLabelPaint.color = if (sAfSharp) Color.parseColor("#E6EDF3") else goldColor
+            canvas.drawText(sFocusLabel, centerX, bottom + 22f, meterLabelPaint)
+
+            bubbleFillPaint.color = if (sAfSharp) greenColor else goldColor
+            canvas.drawCircle(centerX - 18f, bottom + 40f, 5.5f, bubbleFillPaint)
+            meterLabelPaint.color = if (sAfSharp) greenColor else goldColor
+            canvas.drawText(if (sAfSharp) "AF" else "...", centerX + 6f, bottom + 46f, meterLabelPaint)
+        }
+
         private fun drawCornerBrackets(canvas: Canvas, r: RectF, color: Int) {
             val cornerLen = min(r.width(), r.height()).coerceAtLeast(60f) * 0.22f
             val clampedLen = cornerLen.coerceIn(22f, 64f)
@@ -1643,16 +2001,12 @@ class MainActivity : AppCompatActivity() {
             bracketPaint.color = color
 
             fun strokeCorner(p: Paint) {
-                // Top-left
                 canvas.drawLine(r.left, r.top, r.left + clampedLen, r.top, p)
                 canvas.drawLine(r.left, r.top, r.left, r.top + clampedLen, p)
-                // Top-right
                 canvas.drawLine(r.right, r.top, r.right - clampedLen, r.top, p)
                 canvas.drawLine(r.right, r.top, r.right, r.top + clampedLen, p)
-                // Bottom-left
                 canvas.drawLine(r.left, r.bottom, r.left + clampedLen, r.bottom, p)
                 canvas.drawLine(r.left, r.bottom, r.left, r.bottom - clampedLen, p)
-                // Bottom-right
                 canvas.drawLine(r.right, r.bottom, r.right - clampedLen, r.bottom, p)
                 canvas.drawLine(r.right, r.bottom, r.right, r.bottom - clampedLen, p)
             }
@@ -1673,12 +2027,11 @@ class MainActivity : AppCompatActivity() {
             canvas.drawRoundRect(tapeRect, 14f, 14f, badgeBorderPaint)
 
             val cx = tapeRect.centerX()
-            val pxPerDeg = tapeW / 90f // shows ±45° window
+            val pxPerDeg = tapeW / 90f
 
             canvas.save()
             canvas.clipRect(tapeRect)
 
-            // Draw tick marks every 15° relative to current orbit heading
             val baseStep = (floor(sCurrentOrbitDeg / 15f).toInt() - 4)
             for (k in baseStep..(baseStep + 8)) {
                 val deg = k * 15f
@@ -1712,7 +2065,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Center fixed needle
             horizonPaint.color = if (sYawOk) greenColor else Color.WHITE
             canvas.drawLine(cx, tapeRect.top + 2f, cx, tapeRect.bottom - 2f, horizonPaint)
             canvas.restore()
