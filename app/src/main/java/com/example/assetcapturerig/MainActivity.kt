@@ -24,6 +24,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -43,12 +44,15 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
@@ -67,6 +71,7 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.*
 
 class MainActivity : AppCompatActivity() {
@@ -114,23 +119,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullPreviewLabel: TextView
     private lateinit var closePreviewBtn: Button
 
-    private val debugLog = StringBuilder("App Initialized (CameraX + MediaPipe Hand Landmarker + 2D Surface-Slide)\n")
+    private val debugLog = StringBuilder("App Initialized (CameraX 640x480 + 5 FPS MediaPipe Hands + 2D Surface-Slide)\n")
     private var toneGen: ToneGenerator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var ioExecutor: ExecutorService
     private lateinit var mlExecutor: ExecutorService
+    private lateinit var mpExecutor: ExecutorService
 
     // =========================================================
-    // CAMERAX, CAMERA2 FOCUS GUARD, ML KIT & MEDIAPIPE HANDS
+    // CAMERAX, CAMERA2 FOCUS GUARD, ML KIT & 5 FPS MEDIAPIPE
     // =========================================================
     private var cameraProvider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
     private var imageCapture: ImageCapture? = null
     private var objectDetector: ObjectDetector? = null
+
     private val handLandmarkerLock = Any()
     private var handLandmarker: HandLandmarker? = null
-    private var lastMpDispatchMs = 0L
-    private var lastMpTimestampMs = 0L
+    private val isMpInFlight = AtomicBoolean(false)
+    private val isMpReady = AtomicBoolean(false)
+    @Volatile private var lastMpDispatchMs = 0L
+    @Volatile private var lastMpTimestampMs = 0L
+    private val mpThrottleIntervalMs = 200L // 5 FPS cap
 
     private var isCameraReady = false
     private var isTorchEnabled = false
@@ -291,7 +301,6 @@ class MainActivity : AppCompatActivity() {
     private var tMaxSlideProgress = 0f
     private var tAwaitingTurn = false
     private var tTurnDetected = false
-    private var tHandPresenceFrames = 0
     private var tIsHandActive = false
     private var tLastHandSeenMs = 0L
     private var tLastMpResultMs = 0L
@@ -305,7 +314,7 @@ class MainActivity : AppCompatActivity() {
     private var isSessionLocked = false
     private var frontHeadingRad = 0f
     private var currentStepIdx = 0
-    private var isCapturing = false
+    @Volatile private var isCapturing = false
     private var isBatchUploading = false
 
     private val captureHoldDurationMs = 3000L
@@ -346,10 +355,12 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashRecorder()
         setContentView(R.layout.activity_main)
 
         ioExecutor = Executors.newSingleThreadExecutor()
         mlExecutor = Executors.newSingleThreadExecutor()
+        mpExecutor = Executors.newSingleThreadExecutor()
 
         rootLayout = findViewById(R.id.rootLayout)
         previewView = findViewById(R.id.previewView)
@@ -382,6 +393,14 @@ class MainActivity : AppCompatActivity() {
         fullImageView = findViewById(R.id.fullImageView)
         fullPreviewLabel = findViewById(R.id.fullPreviewLabel)
         closePreviewBtn = findViewById(R.id.closePreviewBtn)
+
+        // Surface any prior crash trace inside the Diagnostics dialog
+        val prefs = getSharedPreferences("rig_crash_prefs", Context.MODE_PRIVATE)
+        val lastCrash = prefs.getString("last_crash", null)
+        if (!lastCrash.isNullOrBlank()) {
+            debugLog.append("--- PREVIOUS CRASH ---\n$lastCrash\n----------------------\n")
+            prefs.edit().remove("last_crash").apply()
+        }
 
         // Lift status banner above the center aiming zone
         (distIndicator.parent as? View)?.let { hudBanner ->
@@ -480,6 +499,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun installCrashRecorder() {
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val trace = Log.getStackTraceString(throwable).take(1800)
+                getSharedPreferences("rig_crash_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("last_crash", "[${thread.name}] $trace")
+                    .commit()
+            } catch (_: Throwable) {}
+            prevHandler?.uncaughtException(thread, throwable)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         orientationSensor?.let {
@@ -506,42 +539,52 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         isLoopRunning = false
         mainHandler.removeCallbacks(uiTickRunnable)
+        isMpReady.set(false)
         try {
             sensorManager.unregisterListener(imuListener)
             if (isTorchEnabled) setTorchEnabled(false, showToast = false)
             cameraProvider?.unbindAll()
-            synchronized(handLandmarkerLock) {
-                handLandmarker?.close()
-                handLandmarker = null
+            mpExecutor.execute {
+                synchronized(handLandmarkerLock) {
+                    try { handLandmarker?.close() } catch (_: Throwable) {}
+                    handLandmarker = null
+                }
             }
             objectDetector?.close()
             objectDetector = null
-            ioExecutor.shutdownNow()
-            mlExecutor.shutdownNow()
+            ioExecutor.shutdown()
+            mlExecutor.shutdown()
+            mpExecutor.shutdown()
         } catch (_: Exception) {}
     }
 
     // =========================================================================
-    // MEDIAPIPE HAND LANDMARKER (SEMANTIC HUMAN HAND DETECTOR)
+    // MEDIAPIPE HAND LANDMARKER (ISOLATED 5 FPS, 1-HAND, CPU, ZERO-QUEUE)
     // =========================================================================
     private fun initHandLandmarkerAsync() {
-        mlExecutor.execute {
+        mpExecutor.execute {
             try {
                 val baseOptions = BaseOptions.builder()
+                    .setDelegate(Delegate.CPU)
                     .setModelAssetPath("hand_landmarker.task")
                     .build()
 
                 val options = HandLandmarker.HandLandmarkerOptions.builder()
                     .setBaseOptions(baseOptions)
                     .setRunningMode(RunningMode.LIVE_STREAM)
-                    .setNumHands(2)
-                    .setMinHandDetectionConfidence(0.50f)
-                    .setMinHandPresenceConfidence(0.50f)
-                    .setMinTrackingConfidence(0.45f)
+                    .setNumHands(1)
+                    .setMinHandDetectionConfidence(0.55f)
+                    .setMinHandPresenceConfidence(0.55f)
+                    .setMinTrackingConfidence(0.50f)
                     .setResultListener { result, inputImage ->
-                        onMediaPipeHandsResult(result, inputImage)
+                        try {
+                            onMediaPipeHandsResult(result, inputImage)
+                        } finally {
+                            isMpInFlight.set(false)
+                        }
                     }
                     .setErrorListener { error ->
+                        isMpInFlight.set(false)
                         Log.e("HandLandmarker", "MediaPipe runtime error", error)
                         logDebug("⚠️ MediaPipe Error: ${error.message}")
                     }
@@ -551,14 +594,16 @@ class MainActivity : AppCompatActivity() {
                 synchronized(handLandmarkerLock) {
                     handLandmarker = created
                 }
-                logDebug("✓ MediaPipe Hand Landmarker Active (LIVE_STREAM, 2 hands)")
-            } catch (e: Exception) {
-                Log.e("HandLandmarker", "Failed to initialize HandLandmarker", e)
-                logDebug("❌ MediaPipe Init Failed: ${e.message}")
+                isMpReady.set(true)
+                logDebug("✓ MediaPipe Hand Landmarker Active (5 FPS, 1 hand, CPU)")
+            } catch (t: Throwable) {
+                isMpReady.set(false)
+                Log.e("HandLandmarker", "Failed to initialize HandLandmarker", t)
+                logDebug("❌ MediaPipe Init Failed: ${t.javaClass.simpleName}: ${t.message}")
                 runOnUiThread {
                     Toast.makeText(
                         this,
-                        "Hand model unavailable (${e.javaClass.simpleName}) — check hand_landmarker.task",
+                        "Hand model unavailable (${t.javaClass.simpleName}) — check Diagnostics",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -566,27 +611,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun dispatchToHandLandmarker(rawBmp: Bitmap, rotDeg: Int) {
-        val maxSide = max(rawBmp.width, rawBmp.height).coerceAtLeast(1)
-        val scale = (320f / maxSide).coerceAtMost(1f)
-        val m = android.graphics.Matrix().apply {
-            if (rotDeg != 0) postRotate(rotDeg.toFloat())
-            if (scale < 1f) postScale(scale, scale)
-        }
-        val uprightBmp = if (m.isIdentity) {
-            rawBmp
-        } else {
-            Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, false)
-        }
-        val mpImage = BitmapImageBuilder(uprightBmp).build()
+    private fun dispatchScaledBitmapToMediaPipe(scaledBmp: Bitmap) {
+        mpExecutor.execute {
+            try {
+                val mpImage = BitmapImageBuilder(scaledBmp).build()
+                val rawTs = SystemClock.uptimeMillis()
+                val ts = if (rawTs <= lastMpTimestampMs) lastMpTimestampMs + 1L else rawTs
+                lastMpTimestampMs = ts
 
-        // MediaPipe LIVE_STREAM strictly requires monotonically increasing timestamps
-        val rawTs = SystemClock.uptimeMillis()
-        val ts = if (rawTs <= lastMpTimestampMs) lastMpTimestampMs + 1L else rawTs
-        lastMpTimestampMs = ts
-
-        synchronized(handLandmarkerLock) {
-            handLandmarker?.detectAsync(mpImage, ts)
+                val dispatched = synchronized(handLandmarkerLock) {
+                    val hl = handLandmarker
+                    if (hl != null && isMpReady.get()) {
+                        hl.detectAsync(mpImage, ts)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!dispatched) {
+                    isMpInFlight.set(false)
+                }
+            } catch (t: Throwable) {
+                isMpInFlight.set(false)
+                Log.w("HandLandmarker", "Dispatch failed: ${t.message}")
+            }
         }
     }
 
@@ -625,17 +673,14 @@ class MainActivity : AppCompatActivity() {
             if (hasHand) {
                 tLastHandSeenMs = now
                 if (tAwaitingTurn) {
-                    tHandPresenceFrames++
-                    if (tHandPresenceFrames >= 2) {
-                        tTurnDetected = true
-                    }
+                    tTurnDetected = true
                 }
             }
         }
     }
 
     // =========================================================================
-    // SENSOR & CAMERAX + CAMERA2INTEROP + ML KIT + LUMA SURFACE TRACKER INIT
+    // SENSOR & CAMERAX + CAMERA2INTEROP + ML KIT + 5 FPS MEDIAPIPE PIPELINE
     // =========================================================================
     private fun initSensors() {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -696,7 +741,18 @@ class MainActivity : AppCompatActivity() {
                     .build()
                 imageCapture = capture
 
+                // Constrain ImageAnalysis to 640x480 to prevent high-res YUV OOM spikes
+                val analysisResSelector = ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(640, 480),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                        )
+                    )
+                    .build()
+
                 val analysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(analysisResSelector)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                     .build()
@@ -711,32 +767,51 @@ class MainActivity : AppCompatActivity() {
                     val imgW = if (rotDeg == 90 || rotDeg == 270) imageProxy.height.toFloat() else imageProxy.width.toFloat()
                     val imgH = if (rotDeg == 90 || rotDeg == 270) imageProxy.width.toFloat() else imageProxy.height.toFloat()
 
-                    var convertedBmp: Bitmap? = null
                     if (isStationaryMode && imageProxy.format == ImageFormat.YUV_420_888) {
-                        // 2D Surface-Slide ZNCC patch tracker (uses duplicated Y-plane, zero side effects)
+                        // 1. 2D Surface-Slide ZNCC patch tracker (lightweight luma sample)
                         processLumaSurfaceSlide(imageProxy, rotDeg, imgW, imgH)
 
-                        // MediaPipe Hand Landmarker (~15 FPS throttled, semantic human hands only)
+                        // 2. 5 FPS MediaPipe Hand Landmarker with strict single-frame backpressure
                         val nowUp = SystemClock.uptimeMillis()
-                        if ((nowUp - lastMpDispatchMs) >= 65L) {
+                        if (isMpInFlight.get() && (nowUp - lastMpDispatchMs) > 1500L) {
+                            // Watchdog reset if a MediaPipe callback was ever dropped
+                            isMpInFlight.set(false)
+                        }
+                        if (!isCapturing && isMpReady.get() &&
+                            (nowUp - lastMpDispatchMs) >= mpThrottleIntervalMs &&
+                            isMpInFlight.compareAndSet(false, true)
+                        ) {
                             lastMpDispatchMs = nowUp
+                            var rawBmp: Bitmap? = null
                             try {
-                                convertedBmp = imageProxy.toBitmap()
-                                dispatchToHandLandmarker(convertedBmp, rotDeg)
-                            } catch (e: Exception) {
-                                Log.w("HandLandmarker", "Frame dispatch skipped: ${e.message}")
+                                rawBmp = imageProxy.toBitmap()
+                                for (plane in imageProxy.planes) {
+                                    plane.buffer.rewind()
+                                }
+                                val maxSide = max(rawBmp.width, rawBmp.height).coerceAtLeast(1)
+                                val scale = (256f / maxSide).coerceAtMost(1f)
+                                val m = android.graphics.Matrix().apply {
+                                    if (rotDeg != 0) postRotate(rotDeg.toFloat())
+                                    if (scale < 1f) postScale(scale, scale)
+                                }
+                                val scaledBmp = if (m.isIdentity) {
+                                    rawBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                } else {
+                                    Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, false)
+                                }
+                                rawBmp.recycle()
+                                rawBmp = null
+                                dispatchScaledBitmapToMediaPipe(scaledBmp)
+                            } catch (t: Throwable) {
+                                try { rawBmp?.recycle() } catch (_: Throwable) {}
+                                isMpInFlight.set(false)
+                                Log.w("HandLandmarker", "Frame sample skipped: ${t.message}")
                             }
                         }
                     }
 
-                    if (convertedBmp != null) {
-                        val inputImage = InputImage.fromBitmap(convertedBmp, rotDeg)
-                        imageProxy.close()
-                        detector.process(inputImage)
-                            .addOnSuccessListener(mainExecutor) { objects ->
-                                onMlObjectsDetected(objects, imgW, imgH)
-                            }
-                    } else {
+                    // 3. ML Kit Object Detection directly from MediaImage (zero bitmap copy; closes imageProxy on finish)
+                    try {
                         val inputImage = InputImage.fromMediaImage(mediaImage, rotDeg)
                         detector.process(inputImage)
                             .addOnSuccessListener(mainExecutor) { objects ->
@@ -745,6 +820,8 @@ class MainActivity : AppCompatActivity() {
                             .addOnCompleteListener {
                                 imageProxy.close()
                             }
+                    } catch (t: Throwable) {
+                        imageProxy.close()
                     }
                 }
 
@@ -768,7 +845,7 @@ class MainActivity : AppCompatActivity() {
 
                 val minCmStr = if (minFocusD > 0.1f) "${(100f / minFocusD).roundToInt()}cm" else "N/A"
                 logDebug(
-                    "✓ CameraX + MediaPipe Active | MinFocus: $minCmStr (${String.format(Locale.US, "%.1f", minFocusD)}D, calib=$isLensFocusCalibrated)"
+                    "✓ CameraX 640x480 + 5 FPS MediaPipe Active | MinFocus: $minCmStr (${String.format(Locale.US, "%.1f", minFocusD)}D, calib=$isLensFocusCalibrated)"
                 )
             } catch (e: Exception) {
                 Log.e("CameraInit", "Failed to bind CameraX", e)
@@ -876,7 +953,6 @@ class MainActivity : AppCompatActivity() {
         val viewH = cachedViewH
         if (viewW <= 0f || viewH <= 0f || imgW <= 0f || imgH <= 0f) return
 
-        // Only extract luma when we need to seed, track surface patches, or check turntable turn
         val needsLuma = synchronized(trackerLock) {
             pendingSeedLabel != null || activePatches.isNotEmpty() || tAwaitingTurn
         }
@@ -915,7 +991,6 @@ class MainActivity : AppCompatActivity() {
             val roiCx = (roiL + roiR) * 0.5f
             val roiCy = (roiT + roiB) * 0.5f
 
-            // 1. Seed Surface-Slide Patches immediately after a side capture completes
             val seedLabel = pendingSeedLabel
             if (seedLabel != null) {
                 pendingSeedLabel = null
@@ -923,7 +998,6 @@ class MainActivity : AppCompatActivity() {
                 tAwaitingTurn = pendingArmTurnGate
                 pendingArmTurnGate = false
                 tTurnDetected = false
-                tHandPresenceFrames = 0
                 tSlideProgress = 0f
                 tMaxSlideProgress = 0f
                 activePatches.clear()
@@ -980,7 +1054,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 2. Track Surface-Slide Patches Across Rotating Object (Paused while MediaPipe sees a hand)
             if (activePatches.isNotEmpty() && !tIsHandActive &&
                 (tTrackState == SurfaceTrackState.TRACKING || tTrackState == SurfaceTrackState.EDGE_REACHED)
             ) {
@@ -1071,7 +1144,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 3. Brightness-Normalized Turntable Appearance Backup (handles hands-free spinning)
             if (tAwaitingTurn && !tTurnDetected && !tIsHandActive && hasRefSnapLuma &&
                 smoothGyroRadPerSec < 0.18f && (now - tLastHandSeenMs) > 350L
             ) {
@@ -1126,7 +1198,6 @@ class MainActivity : AppCompatActivity() {
             tTrackState = SurfaceTrackState.INACTIVE
             tAwaitingTurn = false
             tTurnDetected = false
-            tHandPresenceFrames = 0
             tSlideProgress = 0f
             tMaxSlideProgress = 0f
             tIsHandActive = false
@@ -1291,7 +1362,7 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(
             this,
             if (isStationaryMode) {
-                "Stationary Mode: MediaPipe hand detection + 2D surface-slide active"
+                "Stationary Mode: 5 FPS MediaPipe hand detection + 2D surface-slide"
             } else {
                 "Orbit Mode: Walk 90° around the asset using compass tape"
             },
@@ -1527,7 +1598,6 @@ class MainActivity : AppCompatActivity() {
         cachedViewW = w
         cachedViewH = h
 
-        // Expire stale ML object detections after 450ms
         if (hasTrackedObject && (now - lastDetectionMs) > 450L) {
             hasTrackedObject = false
             synchronized(trackerLock) { tHasSharedBox = false }
@@ -1537,7 +1607,6 @@ class MainActivity : AppCompatActivity() {
         val step = sequence[stepIdx]
         val isComplete = isSessionLocked && currentStepIdx >= sequence.size
 
-        // Snapshot MediaPipe Hand & 2D Surface-Slide state atomically
         val trackState: SurfaceTrackState
         val markerLabel: String
         val markerX: Float
@@ -1552,8 +1621,8 @@ class MainActivity : AppCompatActivity() {
         val handLandmarksSnapshot: List<FloatArray>
 
         synchronized(trackerLock) {
-            // Expire stale hand skeleton if MediaPipe hasn't received a frame recently
-            if (tIsHandActive && (now - tLastMpResultMs) > 650L) {
+            // 900ms stale timeout accommodates 5 FPS MediaPipe cadence cleanly
+            if (tIsHandActive && (now - tLastMpResultMs) > 900L) {
                 tIsHandActive = false
                 tHandLandmarksScreen.clear()
             }
@@ -1764,7 +1833,6 @@ class MainActivity : AppCompatActivity() {
             !isTooCloseForLens
         }
 
-        // In Stationary Mode: require turn completion + real human hands clear via MediaPipe
         val isStationaryGateOk = if (isStationaryMode && !step.isTopOverhead) {
             !awaitingTurn && isHandClear
         } else if (isStationaryMode && step.isTopOverhead) {
@@ -1963,7 +2031,6 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Session active
         if (step.isTopOverhead) {
             setTextIfChanged(valDist, if (isStationaryMode) (if (handActive) "HAND SEEN" else "SPIN: TOP") else "HDG: ${yawErrDeg.roundToInt()}°")
             setTextIfChanged(valAlign, "DOWN: ${liveDownTiltDeg.roundToInt()}°")
@@ -1989,7 +2056,6 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Line 1: Stationary Turn Guidance (MediaPipe Hands) vs. Orbit Yaw Guidance
         if (isStationaryMode && !step.isTopOverhead) {
             when {
                 handActive -> {
@@ -2027,7 +2093,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Line 2: Upright Pitch/Roll or Overhead Bubble Level
         if (isPitchRollOk) {
             setTextIfChanged(
                 normalIndicator,
@@ -2040,7 +2105,6 @@ class MainActivity : AppCompatActivity() {
             setTextIfChanged(normalIndicator, "LEVEL PHONE UPRIGHT (P:${livePitchDeg.roundToInt()}° R:${liveRollDeg.roundToInt()}°)", Color.parseColor("#E3B341"))
         }
 
-        // Line 3: Dual-Axis Distance-Fill + Focus + Stillness
         when {
             distState == DistanceState.TOO_CLOSE -> {
                 setTextIfChanged(centerIndicator, distHint, Color.parseColor("#F85149"))
@@ -2337,7 +2401,7 @@ class MainActivity : AppCompatActivity() {
             }
             val sv = ScrollView(this).apply { addView(tv) }
             AlertDialog.Builder(this)
-                .setTitle("CameraX + MediaPipe Hands Diagnostics")
+                .setTitle("CameraX + 5 FPS MediaPipe Diagnostics")
                 .setView(sv)
                 .setPositiveButton("OK", null)
                 .setNeutralButton("Clear") { _, _ -> debugLog.clear() }
@@ -2396,7 +2460,6 @@ class MainActivity : AppCompatActivity() {
         private var sDwellProgress = 0f
         private var sCountdownSec = 0
 
-        // Standard 21-keypoint MediaPipe hand skeleton connections
         private val handBones = intArrayOf(
             0, 1, 1, 2, 2, 3, 3, 4,
             0, 5, 5, 6, 6, 7, 7, 8,
@@ -2644,7 +2707,6 @@ class MainActivity : AppCompatActivity() {
             val cx = w * 0.5f
             val cy = h * 0.5f
 
-            // 1. Matched-Scale Horizontal Calipers (Shots 1..4)
             if (sShowCalipers) {
                 val halfH = (h * sCaliperFrac) * 0.5f
                 val topY = (cy - halfH).coerceAtLeast(h * 0.14f)
@@ -2658,7 +2720,6 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawText("MATCH BASE", rightX, botY + 24f, caliperLabelPaint)
             }
 
-            // 2. Animated ML Kit Corner Target Brackets + Center-Pull Sightline
             if (sHasBox) {
                 val color = when {
                     !isMlGatingEnabled -> Color.argb(110, 180, 195, 210)
@@ -2679,20 +2740,16 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawCircle(bx, by, 8f, bubbleFillPaint)
             }
 
-            // 3. Live MediaPipe Hand Landmarks Skeleton (visual confirmation of semantic hand detection)
             if (sStationaryMode && sHandLandmarks.isNotEmpty()) {
                 drawDetectedHands(canvas)
             }
 
-            // 4. 2D Surface-Slide Captured-Face Badge (Stationary Mode, all shapes)
             if (sSessionLocked && sStationaryMode && !sTopMode && sTrackState != SurfaceTrackState.INACTIVE) {
                 drawSurfaceSlideMarker(canvas, w, h)
             }
 
-            // 5. Live Vertical Distance-Fill & Lens-Focus Meter (Left Edge)
             drawDistanceFillMeter(canvas, h, cy)
 
-            // 6. Top Guidance Bar: Turn-Progress Banner (SPIN) or Cardinal Compass Ribbon (ORBIT)
             if (sSessionLocked && !sTopMode) {
                 if (sStationaryMode) {
                     drawStationaryTurnRibbon(canvas, w, h)
@@ -2701,7 +2758,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 7. Gyro Stillness Ring
             val reticleR = 68f
             val shakeExtraR = (1f - sStillnessFrac) * 44f
             stillnessPaint.color = if (sStillOk) {
@@ -2711,7 +2767,6 @@ class MainActivity : AppCompatActivity() {
             }
             canvas.drawCircle(cx, cy, reticleR + shakeExtraR, stillnessPaint)
 
-            // 8. Center Bullseye + Dual-Axis Artificial Horizon (or 2D Top Bubble Level)
             reticlePaint.color = if (sAllReady) greenColor else Color.argb(155, 255, 255, 255)
             reticlePaint.strokeWidth = if (sAllReady) 4.5f else 3.0f
             canvas.drawCircle(cx, cy, reticleR, reticlePaint)
@@ -2749,7 +2804,6 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawLine(cx + hdx * innerGap, hy + hdy * innerGap, cx + hdx * outerEnd, hy + hdy * outerEnd, horizonPaint)
             }
 
-            // 9. 3-Second Anti-Blur Countdown Arc & Badge
             if (sCountdownSec > 0 || sDwellProgress > 0.01f) {
                 val arcR = reticleR + 11f
                 dwellArcRect.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
