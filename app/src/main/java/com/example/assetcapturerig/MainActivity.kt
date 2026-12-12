@@ -823,10 +823,11 @@ class MainActivity : AppCompatActivity() {
     private fun copyRgbaProxyToReusableBitmap(imageProxy: ImageProxy): Bitmap {
         val w = imageProxy.width
         val h = imageProxy.height
-        var bmp = reusableMlBmp
-        if (bmp == null || bmp.isRecycled || bmp.width != w || bmp.height != h) {
-            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            reusableMlBmp = bmp
+        val existingBmp = reusableMlBmp
+        val bmp: Bitmap = if (existingBmp != null && !existingBmp.isRecycled && existingBmp.width == w && existingBmp.height == h) {
+            existingBmp
+        } else {
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { reusableMlBmp = it }
         }
 
         val plane = imageProxy.planes[0]
@@ -839,10 +840,11 @@ class MainActivity : AppCompatActivity() {
             bmp.copyPixelsFromBuffer(srcBuf)
         } else {
             val needed = rowBytes * h
-            var packed = reusablePackedBuf
-            if (packed == null || packed.capacity() < needed) {
-                packed = ByteBuffer.allocateDirect(needed)
-                reusablePackedBuf = packed
+            val existingBuf = reusablePackedBuf
+            val packed: ByteBuffer = if (existingBuf != null && existingBuf.capacity() >= needed) {
+                existingBuf
+            } else {
+                ByteBuffer.allocateDirect(needed).also { reusablePackedBuf = it }
             }
             packed.clear()
             val srcDup = srcBuf.duplicate()
@@ -869,11 +871,14 @@ class MainActivity : AppCompatActivity() {
         val dstW = (uprightW * scale).roundToInt().coerceAtLeast(32)
         val dstH = (uprightH * scale).roundToInt().coerceAtLeast(32)
 
-        var dstBmp = reusableMpBmp
-        if (dstBmp == null || dstBmp.isRecycled || dstBmp.width != dstW || dstBmp.height != dstH) {
-            dstBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
-            reusableMpBmp = dstBmp
-            reusableMpCanvas = Canvas(dstBmp)
+        val existingBmp = reusableMpBmp
+        val dstBmp: Bitmap = if (existingBmp != null && !existingBmp.isRecycled && existingBmp.width == dstW && existingBmp.height == dstH) {
+            existingBmp
+        } else {
+            Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888).also {
+                reusableMpBmp = it
+                reusableMpCanvas = Canvas(it)
+            }
         }
         val canvas = reusableMpCanvas ?: Canvas(dstBmp).also { reusableMpCanvas = it }
 
