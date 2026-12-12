@@ -37,7 +37,6 @@ import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
@@ -67,6 +66,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -97,7 +97,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var torchToggleBtn: TextView
     private lateinit var mlToggleBtn: TextView
     private lateinit var modeToggleBtn: TextView
-    private lateinit var baselineToggleBtn: TextView
     private lateinit var unlockTargetBtn: TextView
     private lateinit var resetSessionBtn: TextView
 
@@ -121,7 +120,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullPreviewLabel: TextView
     private lateinit var closePreviewBtn: Button
 
-    private val debugLog = StringBuilder("App Initialized (CameraX + Tap-to-Lock ML + Sticky Baseline + 5 FPS MediaPipe)\n")
+    private val debugLog = StringBuilder("App Initialized (CameraX 480x360 RGBA + Real-Time GPU MediaPipe + Adaptive ML Box)\n")
     private var toneGen: ToneGenerator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var ioExecutor: ExecutorService
@@ -129,7 +128,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var mpExecutor: ExecutorService
 
     // =========================================================
-    // CAMERAX, CAMERA2 FOCUS GUARD, ML KIT & 5 FPS MEDIAPIPE
+    // CAMERAX, CAMERA2 FOCUS GUARD, ML KIT & REAL-TIME MEDIAPIPE
     // =========================================================
     private var cameraProvider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
@@ -140,15 +139,24 @@ class MainActivity : AppCompatActivity() {
     private var handLandmarker: HandLandmarker? = null
     private val isMpInFlight = AtomicBoolean(false)
     private val isMpReady = AtomicBoolean(false)
+    @Volatile private var mpUsingGpu = false
+    @Volatile private var mpGpuFallbackTriggered = false
     @Volatile private var lastMpDispatchMs = 0L
     @Volatile private var lastMpTimestampMs = 0L
-    private val mpThrottleIntervalMs = 200L // 5 FPS cap
+    private val mpThrottleIntervalMs = 33L // Up to 30 FPS (paced dynamically by isMpInFlight)
+
+    // Pre-allocated zero-GC frame buffers (accessed strictly on mlExecutor)
+    private var reusableMlBmp: Bitmap? = null
+    private var reusablePackedBuf: ByteBuffer? = null
+    private var reusableMpBmp: Bitmap? = null
+    private var reusableMpCanvas: Canvas? = null
+    private val mpDrawMatrix = android.graphics.Matrix()
+    private val mpDrawPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     private var isCameraReady = false
     private var isTorchEnabled = false
     private var isMlGatingEnabled = true
     @Volatile private var isStationaryMode = true
-    private var isBaselineEnabled = true
 
     @Volatile private var cachedViewW = 0f
     @Volatile private var cachedViewH = 0f
@@ -309,7 +317,7 @@ class MainActivity : AppCompatActivity() {
     private var isBatchUploading = false
 
     private val captureHoldDurationMs = 3000L
-    private val handClearSettleMs = 700L
+    private val handClearSettleMs = 550L
     private var alignStartTime: Long? = null
     private var lastCountdownBeepSec = 0
     private var lastHudCountdownSec = 0
@@ -385,7 +393,6 @@ class MainActivity : AppCompatActivity() {
         fullPreviewLabel = findViewById(R.id.fullPreviewLabel)
         closePreviewBtn = findViewById(R.id.closePreviewBtn)
 
-        // Surface any prior crash trace inside the Diagnostics dialog
         val prefs = getSharedPreferences("rig_crash_prefs", Context.MODE_PRIVATE)
         val lastCrash = prefs.getString("last_crash", null)
         if (!lastCrash.isNullOrBlank()) {
@@ -420,7 +427,7 @@ class MainActivity : AppCompatActivity() {
         setupTelemetryButtons()
         buildThumbnailStrip()
         initSensors()
-        initHandLandmarkerAsync()
+        initHandLandmarkerAsync(preferGpu = true)
         updateStartButtonLabel()
 
         actionButton.setOnClickListener {
@@ -546,7 +553,6 @@ class MainActivity : AppCompatActivity() {
     // TAP-TO-LOCK TARGET REGION & FOCUS LOGIC
     // =========================================================================
     private fun handlePreviewTap(x: Float, y: Float) {
-        // 1. Focus & meter camera on tapped region
         boundCamera?.let { cam ->
             val pt = previewView.meteringPointFactory.createPoint(x, y)
             val action = FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
@@ -558,9 +564,6 @@ class MainActivity : AppCompatActivity() {
         if (!isMlGatingEnabled) return
 
         val now = System.currentTimeMillis()
-
-        // 2. If already locked, tapping inside the locked box only re-focuses without breaking lock.
-        //    Tapping a different detected object switches lock directly to that asset.
         val match = findCandidateNearPoint(x, y, latestCandidates)
         if (match != null) {
             val alreadyLockedSame = isTargetLocked && (
@@ -576,7 +579,6 @@ class MainActivity : AppCompatActivity() {
             }
             pendingTapPoint = null
         } else if (!isTargetLocked) {
-            // No box at that spot on this frame — drop a short 2s target reticle waiting for detection
             pendingTapPoint = PointF(x, y)
             pendingTapTimeMs = now
         }
@@ -591,7 +593,6 @@ class MainActivity : AppCompatActivity() {
         }
         if (containing.isEmpty()) return null
 
-        // Prefer the tightest box directly containing the tap point (avoids grabbing a large table/background box)
         val exactHits = containing.filter { it.rect.contains(x, y) }
         val pool = if (exactHits.isNotEmpty()) exactHits else containing
         return pool.minByOrNull { c ->
@@ -662,62 +663,96 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // MEDIAPIPE HAND LANDMARKER (ISOLATED 5 FPS, 1-HAND, CPU, ZERO-QUEUE)
+    // REAL-TIME MEDIAPIPE HAND LANDMARKER (GPU WITH SAFE CPU FALLBACK)
     // =========================================================================
-    private fun initHandLandmarkerAsync() {
-        mpExecutor.execute {
-            try {
-                val baseOptions = BaseOptions.builder()
-                    .setDelegate(Delegate.CPU)
-                    .setModelAssetPath("hand_landmarker.task")
-                    .build()
+    private fun createHandLandmarkerInstance(delegate: Delegate): HandLandmarker {
+        val baseOptions = BaseOptions.builder()
+            .setDelegate(delegate)
+            .setModelAssetPath("hand_landmarker.task")
+            .build()
 
-                val options = HandLandmarker.HandLandmarkerOptions.builder()
-                    .setBaseOptions(baseOptions)
-                    .setRunningMode(RunningMode.LIVE_STREAM)
-                    .setNumHands(1)
-                    .setMinHandDetectionConfidence(0.55f)
-                    .setMinHandPresenceConfidence(0.55f)
-                    .setMinTrackingConfidence(0.50f)
-                    .setResultListener { result, inputImage ->
-                        try {
-                            onMediaPipeHandsResult(result, inputImage)
-                        } finally {
-                            isMpInFlight.set(false)
-                        }
-                    }
-                    .setErrorListener { error ->
-                        isMpInFlight.set(false)
-                        Log.e("HandLandmarker", "MediaPipe runtime error", error)
-                        logDebug("⚠️ MediaPipe Error: ${error.message}")
-                    }
-                    .build()
-
-                val created = HandLandmarker.createFromOptions(applicationContext, options)
-                synchronized(handLandmarkerLock) {
-                    handLandmarker = created
-                }
-                isMpReady.set(true)
-                logDebug("✓ MediaPipe Hand Landmarker Active (5 FPS, 1 hand, CPU)")
-            } catch (t: Throwable) {
-                isMpReady.set(false)
-                Log.e("HandLandmarker", "Failed to initialize HandLandmarker", t)
-                logDebug("❌ MediaPipe Init Failed: ${t.javaClass.simpleName}: ${t.message}")
-                runOnUiThread {
-                    Toast.makeText(
-                        this,
-                        "Hand model unavailable (${t.javaClass.simpleName}) — check Diagnostics",
-                        Toast.LENGTH_LONG
-                    ).show()
+        val options = HandLandmarker.HandLandmarkerOptions.builder()
+            .setBaseOptions(baseOptions)
+            .setRunningMode(RunningMode.LIVE_STREAM)
+            .setNumHands(1)
+            .setMinHandDetectionConfidence(0.50f)
+            .setMinHandPresenceConfidence(0.50f)
+            .setMinTrackingConfidence(0.45f)
+            .setResultListener { result, inputImage ->
+                try {
+                    onMediaPipeHandsResult(result, inputImage)
+                } finally {
+                    isMpInFlight.set(false)
                 }
             }
+            .setErrorListener { error ->
+                isMpInFlight.set(false)
+                Log.e("HandLandmarker", "MediaPipe runtime error", error)
+                logDebug("⚠️ MediaPipe Error: ${error.message}")
+                if (mpUsingGpu && !mpGpuFallbackTriggered) {
+                    mpGpuFallbackTriggered = true
+                    logDebug("↻ Falling back to CPU delegate after GPU runtime error")
+                    initHandLandmarkerAsync(preferGpu = false)
+                }
+            }
+            .build()
+
+        return HandLandmarker.createFromOptions(applicationContext, options)
+    }
+
+    private fun initHandLandmarkerAsync(preferGpu: Boolean) {
+        mpExecutor.execute {
+            isMpReady.set(false)
+            synchronized(handLandmarkerLock) {
+                try { handLandmarker?.close() } catch (_: Throwable) {}
+                handLandmarker = null
+            }
+
+            var created: HandLandmarker? = null
+            var activeDelegate = Delegate.CPU
+
+            if (preferGpu) {
+                try {
+                    created = createHandLandmarkerInstance(Delegate.GPU)
+                    activeDelegate = Delegate.GPU
+                } catch (t: Throwable) {
+                    Log.w("HandLandmarker", "GPU delegate unavailable, falling back to CPU: ${t.message}")
+                    logDebug("⚠️ GPU delegate unavailable (${t.javaClass.simpleName}) — using CPU")
+                }
+            }
+
+            if (created == null) {
+                try {
+                    created = createHandLandmarkerInstance(Delegate.CPU)
+                    activeDelegate = Delegate.CPU
+                } catch (t: Throwable) {
+                    Log.e("HandLandmarker", "Failed to initialize HandLandmarker on CPU", t)
+                    logDebug("❌ MediaPipe Init Failed: ${t.javaClass.simpleName}: ${t.message}")
+                    runOnUiThread {
+                        Toast.makeText(
+                            this,
+                            "Hand model unavailable (${t.javaClass.simpleName}) — check Diagnostics",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    return@execute
+                }
+            }
+
+            synchronized(handLandmarkerLock) {
+                handLandmarker = created
+            }
+            mpUsingGpu = (activeDelegate == Delegate.GPU)
+            isMpInFlight.set(false)
+            isMpReady.set(true)
+            logDebug("✓ MediaPipe Hand Landmarker Active (${activeDelegate.name}, up to 30 FPS)")
         }
     }
 
-    private fun dispatchScaledBitmapToMediaPipe(scaledBmp: Bitmap) {
+    private fun dispatchReusableBitmapToMediaPipe(uprightMpBmp: Bitmap) {
         mpExecutor.execute {
             try {
-                val mpImage = BitmapImageBuilder(scaledBmp).build()
+                val mpImage = BitmapImageBuilder(uprightMpBmp).build()
                 val rawTs = SystemClock.uptimeMillis()
                 val ts = if (rawTs <= lastMpTimestampMs) lastMpTimestampMs + 1L else rawTs
                 lastMpTimestampMs = ts
@@ -783,7 +818,79 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // SENSOR & CAMERAX + CAMERA2INTEROP + MULTI-OBJECT ML KIT PIPELINE
+    // ZERO-ALLOCATION RGBA FRAME COPY & UPRIGHT SCALING HELPERS
+    // =========================================================================
+    private fun copyRgbaProxyToReusableBitmap(imageProxy: ImageProxy): Bitmap {
+        val w = imageProxy.width
+        val h = imageProxy.height
+        var bmp = reusableMlBmp
+        if (bmp == null || bmp.isRecycled || bmp.width != w || bmp.height != h) {
+            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            reusableMlBmp = bmp
+        }
+
+        val plane = imageProxy.planes[0]
+        val srcBuf = plane.buffer
+        srcBuf.rewind()
+        val rowStride = plane.rowStride
+        val rowBytes = w * 4
+
+        if (rowStride == rowBytes) {
+            bmp.copyPixelsFromBuffer(srcBuf)
+        } else {
+            val needed = rowBytes * h
+            var packed = reusablePackedBuf
+            if (packed == null || packed.capacity() < needed) {
+                packed = ByteBuffer.allocateDirect(needed)
+                reusablePackedBuf = packed
+            }
+            packed.clear()
+            val srcDup = srcBuf.duplicate()
+            for (row in 0 until h) {
+                val rowStart = row * rowStride
+                srcDup.position(rowStart)
+                srcDup.limit(rowStart + rowBytes)
+                packed.put(srcDup)
+            }
+            packed.flip()
+            bmp.copyPixelsFromBuffer(packed)
+        }
+        return bmp
+    }
+
+    private fun drawIntoReusableUprightMpBitmap(srcBmp: Bitmap, rotDeg: Int): Bitmap {
+        val srcW = srcBmp.width
+        val srcH = srcBmp.height
+        val uprightW = if (rotDeg == 90 || rotDeg == 270) srcH else srcW
+        val uprightH = if (rotDeg == 90 || rotDeg == 270) srcW else srcH
+
+        val maxSide = max(uprightW, uprightH).coerceAtLeast(1)
+        val scale = (256f / maxSide).coerceAtMost(1f)
+        val dstW = (uprightW * scale).roundToInt().coerceAtLeast(32)
+        val dstH = (uprightH * scale).roundToInt().coerceAtLeast(32)
+
+        var dstBmp = reusableMpBmp
+        if (dstBmp == null || dstBmp.isRecycled || dstBmp.width != dstW || dstBmp.height != dstH) {
+            dstBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+            reusableMpBmp = dstBmp
+            reusableMpCanvas = Canvas(dstBmp)
+        }
+        val canvas = reusableMpCanvas ?: Canvas(dstBmp).also { reusableMpCanvas = it }
+
+        mpDrawMatrix.reset()
+        mpDrawMatrix.postTranslate(-srcW * 0.5f, -srcH * 0.5f)
+        if (rotDeg != 0) {
+            mpDrawMatrix.postRotate(rotDeg.toFloat())
+        }
+        mpDrawMatrix.postScale(scale, scale)
+        mpDrawMatrix.postTranslate(dstW * 0.5f, dstH * 0.5f)
+
+        canvas.drawBitmap(srcBmp, mpDrawMatrix, mpDrawPaint)
+        return dstBmp
+    }
+
+    // =========================================================================
+    // SENSOR & CAMERAX 480x360 RGBA + PARALLEL ML KIT / MEDIAPIPE PIPELINE
     // =========================================================================
     private fun initSensors() {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -796,9 +903,8 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    @OptIn(ExperimentalCamera2Interop::class, ExperimentalGetImage::class)
+    @OptIn(ExperimentalCamera2Interop::class)
     private fun startCameraPipeline() {
-        // Multi-object streaming mode lets tap-to-lock stick to one object without seeking to others
         val options = ObjectDetectorOptions.Builder()
             .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
             .enableMultipleObjects()
@@ -846,10 +952,11 @@ class MainActivity : AppCompatActivity() {
                     .build()
                 imageCapture = capture
 
+                // 480x360 RGBA_8888 trims ~44% pixel-copy overhead & removes CPU YUV->RGB conversion
                 val analysisResSelector = ResolutionSelector.Builder()
                     .setResolutionStrategy(
                         ResolutionStrategy(
-                            Size(640, 480),
+                            Size(480, 360),
                             ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                         )
                     )
@@ -858,64 +965,44 @@ class MainActivity : AppCompatActivity() {
                 val analysis = ImageAnalysis.Builder()
                     .setResolutionSelector(analysisResSelector)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .build()
 
                 analysis.setAnalyzer(mlExecutor) { imageProxy ->
-                    val mediaImage = imageProxy.image
-                    if (mediaImage == null) {
-                        imageProxy.close()
-                        return@setAnalyzer
-                    }
-                    val rotDeg = imageProxy.imageInfo.rotationDegrees
-                    val imgW = if (rotDeg == 90 || rotDeg == 270) imageProxy.height.toFloat() else imageProxy.width.toFloat()
-                    val imgH = if (rotDeg == 90 || rotDeg == 270) imageProxy.width.toFloat() else imageProxy.height.toFloat()
+                    try {
+                        val rotDeg = imageProxy.imageInfo.rotationDegrees
+                        val imgW = if (rotDeg == 90 || rotDeg == 270) imageProxy.height.toFloat() else imageProxy.width.toFloat()
+                        val imgH = if (rotDeg == 90 || rotDeg == 270) imageProxy.width.toFloat() else imageProxy.height.toFloat()
 
-                    if (isStationaryMode && imageProxy.format == ImageFormat.YUV_420_888) {
-                        // 1. Lightweight turntable turn backup (runs only while awaiting a turn)
-                        processLumaTurnBackup(imageProxy, rotDeg, imgW, imgH)
+                        // 1. Copy RGBA frame into single reusable Bitmap (zero heap allocation)
+                        val mlBmp = copyRgbaProxyToReusableBitmap(imageProxy)
 
-                        // 2. 5 FPS MediaPipe Hand Landmarker with strict single-frame backpressure
-                        val nowUp = SystemClock.uptimeMillis()
-                        if (isMpInFlight.get() && (nowUp - lastMpDispatchMs) > 1500L) {
-                            isMpInFlight.set(false)
-                        }
-                        if (!isCapturing && isMpReady.get() &&
-                            (nowUp - lastMpDispatchMs) >= mpThrottleIntervalMs &&
-                            isMpInFlight.compareAndSet(false, true)
-                        ) {
-                            lastMpDispatchMs = nowUp
-                            var rawBmp: Bitmap? = null
-                            try {
-                                rawBmp = imageProxy.toBitmap()
-                                for (plane in imageProxy.planes) {
-                                    plane.buffer.rewind()
-                                }
-                                val maxSide = max(rawBmp.width, rawBmp.height).coerceAtLeast(1)
-                                val scale = (256f / maxSide).coerceAtMost(1f)
-                                val m = android.graphics.Matrix().apply {
-                                    if (rotDeg != 0) postRotate(rotDeg.toFloat())
-                                    if (scale < 1f) postScale(scale, scale)
-                                }
-                                val scaledBmp = if (m.isIdentity) {
-                                    rawBmp.copy(Bitmap.Config.ARGB_8888, false)
-                                } else {
-                                    Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, false)
-                                }
-                                rawBmp.recycle()
-                                rawBmp = null
-                                dispatchScaledBitmapToMediaPipe(scaledBmp)
-                            } catch (t: Throwable) {
-                                try { rawBmp?.recycle() } catch (_: Throwable) {}
+                        if (isStationaryMode) {
+                            // 2. Lightweight turntable turn backup (runs only while awaiting a turn)
+                            processRgbaTurnBackup(imageProxy, rotDeg, imgW, imgH)
+
+                            // 3. Real-time MediaPipe Hand Landmarker (parallel on mpExecutor, strict in-flight lock)
+                            val nowUp = SystemClock.uptimeMillis()
+                            if (isMpInFlight.get() && (nowUp - lastMpDispatchMs) > 1200L) {
                                 isMpInFlight.set(false)
-                                Log.w("HandLandmarker", "Frame sample skipped: ${t.message}")
+                            }
+                            if (!isCapturing && isMpReady.get() &&
+                                (nowUp - lastMpDispatchMs) >= mpThrottleIntervalMs &&
+                                isMpInFlight.compareAndSet(false, true)
+                            ) {
+                                lastMpDispatchMs = nowUp
+                                try {
+                                    val uprightMpBmp = drawIntoReusableUprightMpBitmap(mlBmp, rotDeg)
+                                    dispatchReusableBitmapToMediaPipe(uprightMpBmp)
+                                } catch (t: Throwable) {
+                                    isMpInFlight.set(false)
+                                    Log.w("HandLandmarker", "Frame draw skipped: ${t.message}")
+                                }
                             }
                         }
-                    }
 
-                    // 3. Multi-Object ML Kit Detection directly from MediaImage
-                    try {
-                        val inputImage = InputImage.fromMediaImage(mediaImage, rotDeg)
+                        // 4. Multi-Object ML Kit Detection (imageProxy closes on completion so mlBmp stays safe)
+                        val inputImage = InputImage.fromBitmap(mlBmp, rotDeg)
                         detector.process(inputImage)
                             .addOnSuccessListener(mainExecutor) { objects ->
                                 onMlObjectsDetected(objects, imgW, imgH)
@@ -924,6 +1011,7 @@ class MainActivity : AppCompatActivity() {
                                 imageProxy.close()
                             }
                     } catch (t: Throwable) {
+                        Log.w("Analyzer", "Frame skipped: ${t.message}")
                         imageProxy.close()
                     }
                 }
@@ -948,7 +1036,7 @@ class MainActivity : AppCompatActivity() {
 
                 val minCmStr = if (minFocusD > 0.1f) "${(100f / minFocusD).roundToInt()}cm" else "N/A"
                 logDebug(
-                    "✓ CameraX + Multi-Object Tap-Lock Active | MinFocus: $minCmStr (${String.format(Locale.US, "%.1f", minFocusD)}D)"
+                    "✓ CameraX 480x360 RGBA Active | MinFocus: $minCmStr (${String.format(Locale.US, "%.1f", minFocusD)}D)"
                 )
             } catch (e: Exception) {
                 Log.e("CameraInit", "Failed to bind CameraX", e)
@@ -959,14 +1047,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // LIGHTWEIGHT BRIGHTNESS-NORMALIZED TURNTABLE TURN BACKUP (SPIN MODE)
+    // LIGHTWEIGHT BRIGHTNESS-NORMALIZED TURNTABLE TURN BACKUP (RGBA -> LUMA)
     // =========================================================================
-    private fun extractUprightLuma(imageProxy: ImageProxy, rotDeg: Int, out: ByteArray) {
-        val yPlane = imageProxy.planes[0]
-        val yBuf = yPlane.buffer.duplicate()
-        val limit = yBuf.limit()
-        val rowStride = yPlane.rowStride
-        val pixStride = yPlane.pixelStride
+    private fun extractUprightLumaFromRgba(imageProxy: ImageProxy, rotDeg: Int, out: ByteArray) {
+        val plane = imageProxy.planes[0]
+        val buf = plane.buffer.duplicate()
+        val limit = buf.limit()
+        val rowStride = plane.rowStride
+        val pixStride = plane.pixelStride.coerceAtLeast(4)
         val rawW = imageProxy.width
         val rawH = imageProxy.height
         val upW = if (rotDeg == 90 || rotDeg == 270) rawH else rawW
@@ -997,13 +1085,16 @@ class MainActivity : AppCompatActivity() {
                         ry = uy
                     }
                 }
-                val idx = (ry * rowStride + rx * pixStride).coerceIn(0, limit - 1)
-                out[dst++] = yBuf.get(idx)
+                val idx = (ry * rowStride + rx * pixStride).coerceIn(0, (limit - 3).coerceAtLeast(0))
+                val r = buf.get(idx).toInt() and 0xFF
+                val g = buf.get(idx + 1).toInt() and 0xFF
+                val b = buf.get(idx + 2).toInt() and 0xFF
+                out[dst++] = ((r * 77 + g * 150 + b * 29) ushr 8).toByte()
             }
         }
     }
 
-    private fun processLumaTurnBackup(imageProxy: ImageProxy, rotDeg: Int, imgW: Float, imgH: Float) {
+    private fun processRgbaTurnBackup(imageProxy: ImageProxy, rotDeg: Int, imgW: Float, imgH: Float) {
         val viewW = cachedViewW
         val viewH = cachedViewH
         if (viewW <= 0f || viewH <= 0f || imgW <= 0f || imgH <= 0f) return
@@ -1029,7 +1120,7 @@ class MainActivity : AppCompatActivity() {
         if (!needArmTurn && !(awaitingTurnNow && !turnAlreadyDetected)) return
 
         val now = System.currentTimeMillis()
-        extractUprightLuma(imageProxy, rotDeg, currLuma)
+        extractUprightLumaFromRgba(imageProxy, rotDeg, currLuma)
 
         if (needArmTurn) {
             System.arraycopy(currLuma, 0, refSnapLuma, 0, currLuma.size)
@@ -1119,7 +1210,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // MULTI-OBJECT ML KIT CALLBACK WITH ANTI-SEEKING REGION LOCK
+    // MULTI-OBJECT ML KIT CALLBACK WITH ANTI-SEEKING LOCK & ADAPTIVE SMOOTHING
     // =========================================================================
     private fun onMlObjectsDetected(objects: List<DetectedObject>?, imgW: Float, imgH: Float) {
         val now = System.currentTimeMillis()
@@ -1158,7 +1249,6 @@ class MainActivity : AppCompatActivity() {
             val maxDim = max(lockedRegion.width(), lockedRegion.height()).coerceAtLeast(80f)
             var matched: CandidateBox? = null
 
-            // Primary match: persistent ML Kit trackingId within sane spatial continuity
             val lockId = lockedTrackingId
             if (lockId != null) {
                 val byId = mappedList.firstOrNull { it.trackingId == lockId }
@@ -1173,7 +1263,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Secondary match: re-acquire inside the same screen region if rotation caused an ID reset
             if (matched == null) {
                 val expandX = lockedRegion.width() * 0.22f
                 val expandY = lockedRegion.height() * 0.22f
@@ -1202,7 +1291,19 @@ class MainActivity : AppCompatActivity() {
                     lockedTrackingId = matched.trackingId
                 }
 
-                val alpha = if (!hasTrackedObject || (now - lastDetectionMs) > 450L) 0.70f else 0.35f
+                // Adaptive filter: steady (0.28) when parked, instant snap (up to 0.90) when moving/rotating
+                val alpha = if (!hasTrackedObject || (now - lastDetectionMs) > 350L) {
+                    0.92f
+                } else {
+                    val maxEdgeDelta = max(
+                        max(abs(matched.rect.left - smoothBox.left), abs(matched.rect.right - smoothBox.right)),
+                        max(abs(matched.rect.top - smoothBox.top), abs(matched.rect.bottom - smoothBox.bottom))
+                    )
+                    val normMove = maxEdgeDelta / viewW.coerceAtLeast(1f)
+                    val ramp = ((normMove - 0.006f) / 0.036f).coerceIn(0f, 1f)
+                    0.28f + ramp * 0.62f
+                }
+
                 smoothBox.left += alpha * (matched.rect.left - smoothBox.left)
                 smoothBox.top += alpha * (matched.rect.top - smoothBox.top)
                 smoothBox.right += alpha * (matched.rect.right - smoothBox.right)
@@ -1218,7 +1319,6 @@ class MainActivity : AppCompatActivity() {
                     tHasSharedBox = true
                 }
 
-                // Auto-unlock only when the locked asset actually exits the frame
                 val visFrac = computeVisibleFractionInFrame(smoothBox, viewW, viewH)
                 val centerOut = smoothBox.centerX() < 0f || smoothBox.centerX() > viewW ||
                     smoothBox.centerY() < 0f || smoothBox.centerY() > viewH
@@ -1248,7 +1348,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // TOP-RIGHT TELEMETRY CONTROLS: FLASH, ML, SPIN/ORBIT, LINE, UNLOCK, RE-ZERO
+    // TOP-RIGHT TELEMETRY CONTROLS: FLASH, ML, SPIN/ORBIT, UNLOCK, RE-ZERO
     // =========================================================================
     private fun setupTelemetryButtons() {
         val density = resources.displayMetrics.density
@@ -1297,24 +1397,6 @@ class MainActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 toggleCaptureMode()
-            }
-        }
-
-        baselineToggleBtn = TextView(this).apply {
-            textSize = 10f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setPadding(padH, padV, padH, padV)
-            isClickable = true
-            isFocusable = true
-            setOnClickListener {
-                isBaselineEnabled = !isBaselineEnabled
-                updateBaselineButtonUI()
-                Toast.makeText(
-                    this@MainActivity,
-                    if (isBaselineEnabled) "Horizontal Alignment Baseline ON" else "Alignment Baseline OFF",
-                    Toast.LENGTH_SHORT
-                ).show()
             }
         }
 
@@ -1367,7 +1449,6 @@ class MainActivity : AppCompatActivity() {
             telemetryBox.addView(torchToggleBtn, lp((6 * density).roundToInt()))
             telemetryBox.addView(mlToggleBtn, lp(gapPx))
             telemetryBox.addView(modeToggleBtn, lp(gapPx))
-            telemetryBox.addView(baselineToggleBtn, lp(gapPx))
             telemetryBox.addView(unlockTargetBtn, lp(gapPx))
             telemetryBox.addView(resetSessionBtn, lp(gapPx))
         }
@@ -1375,7 +1456,6 @@ class MainActivity : AppCompatActivity() {
         updateTorchButtonUI()
         updateMlButtonUI()
         updateModeButtonUI()
-        updateBaselineButtonUI()
     }
 
     private fun toggleCaptureMode() {
@@ -1390,7 +1470,7 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(
             this,
             if (isStationaryMode) {
-                "Stationary Mode: 5 FPS MediaPipe hand-clear + sticky baseline"
+                "Stationary Mode: Real-time MediaPipe hand-clear active"
             } else {
                 "Orbit Mode: Walk 90° around the asset using compass tape"
             },
@@ -1414,23 +1494,6 @@ class MainActivity : AppCompatActivity() {
         modeToggleBtn.background = bg
         modeToggleBtn.text = if (isStationaryMode) "🔄 MODE: SPIN" else "🚶 MODE: ORBIT"
         modeToggleBtn.setTextColor(Color.parseColor(if (isStationaryMode) "#D2A8FF" else "#58A6FF"))
-    }
-
-    private fun updateBaselineButtonUI() {
-        val density = resources.displayMetrics.density
-        val bg = GradientDrawable().apply {
-            cornerRadius = 8f * density
-            if (isBaselineEnabled) {
-                setColor(Color.parseColor("#0D2626"))
-                setStroke((1.3f * density).roundToInt(), Color.parseColor("#39D353"))
-            } else {
-                setColor(Color.parseColor("#161B22"))
-                setStroke((1f * density).roundToInt(), Color.parseColor("#30363D"))
-            }
-        }
-        baselineToggleBtn.background = bg
-        baselineToggleBtn.text = if (isBaselineEnabled) "📏 LINE: ON" else "LINE: OFF"
-        baselineToggleBtn.setTextColor(Color.parseColor(if (isBaselineEnabled) "#3FB950" else "#8B949E"))
     }
 
     private fun updateStartButtonLabel() {
@@ -1547,7 +1610,7 @@ class MainActivity : AppCompatActivity() {
             if (!isTargetLocked && isMlGatingEnabled) {
                 "Tap your asset on screen to lock target"
             } else if (isStationaryMode) {
-                "Stationary capture active — align to baseline & hold steady"
+                "Stationary capture active — hold steady for FRONT"
             } else {
                 "Front 0° locked — hold steady"
             },
@@ -1623,7 +1686,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 60 FPS IMU + DUAL-AXIS FILL + FOCUS + MEDIAPIPE + TAP-LOCK LOOP
+    // 60 FPS IMU + DUAL-AXIS FILL + FOCUS + REAL-TIME HAND + TAP-LOCK LOOP
     // =========================================================================
     private fun normalizeAngleRad(rad: Float): Float {
         var a = rad
@@ -1661,7 +1724,7 @@ class MainActivity : AppCompatActivity() {
         val handLandmarksSnapshot: List<FloatArray>
 
         synchronized(trackerLock) {
-            if (tIsHandActive && (now - tLastMpResultMs) > 900L) {
+            if (tIsHandActive && (now - tLastMpResultMs) > 450L) {
                 tIsHandActive = false
                 tHandLandmarksScreen.clear()
             }
@@ -1681,7 +1744,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Expire stale candidate outlines if detector hasn't returned anything recently
         if (latestCandidates.isNotEmpty() && (now - lastCandidatesMs) > 550L) {
             latestCandidates = emptyList()
         }
@@ -1689,7 +1751,6 @@ class MainActivity : AppCompatActivity() {
             pendingTapPoint = null
         }
 
-        // Maintain tap-to-lock continuity (freeze timeout while hand is rotating the asset)
         if (isTargetLocked) {
             if (handActiveNow || !isHandClear) {
                 lastLockedSeenMs = now
@@ -1942,7 +2003,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             emptyList()
         }
-        val showStickyBaseline = isBaselineEnabled && hasActiveLockedBox && !(isSessionLocked && step.isTopOverhead)
 
         hudOverlay.updateHudState(
             sessionLocked = isSessionLocked,
@@ -1966,7 +2026,6 @@ class MainActivity : AppCompatActivity() {
             boxState = boxState,
             candidateRects = candidateRects,
             pendingTap = pendingTapPoint,
-            showStickyBaseline = showStickyBaseline,
             showCalipers = isSessionLocked && !isComplete && !step.isTopOverhead,
             caliperFrac = targetScaleHeightFrac,
             dominantFill = dominantFill,
@@ -2061,7 +2120,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 !isPitchRollOk -> {
                     setTextIfChanged(distIndicator, "LEVEL PHONE UPRIGHT (P:${livePitchDeg.roundToInt()}° R:${liveRollDeg.roundToInt()}°)", Color.parseColor("#E3B341"))
-                    setTextIfChanged(normalIndicator, "LEVEL HORIZON SO BASELINE TURNS GREEN", Color.parseColor("#58A6FF"))
+                    setTextIfChanged(normalIndicator, "ALIGN HORIZON WINGS GREEN", Color.parseColor("#58A6FF"))
                 }
                 distState == DistanceState.TOO_CLOSE -> {
                     setTextIfChanged(distIndicator, distHint, Color.parseColor("#F85149"))
@@ -2072,10 +2131,10 @@ class MainActivity : AppCompatActivity() {
                     setTextIfChanged(normalIndicator, "FILL GREEN ZONE ON LEFT BAR", Color.parseColor("#58A6FF"))
                 }
                 else -> {
-                    setTextIfChanged(distIndicator, if (distHint.isNotEmpty()) distHint else "✓ TARGET LOCKED & BASELINE LEVEL", Color.parseColor("#3FB950"))
+                    setTextIfChanged(distIndicator, if (distHint.isNotEmpty()) distHint else "✓ TARGET LOCKED & UPRIGHT LEVEL", Color.parseColor("#3FB950"))
                     setTextIfChanged(
                         normalIndicator,
-                        if (isStationaryMode) "SQUARE ASSET TO GREEN LINE & TAP START" else "SQUARE ASSET TO GREEN LINE & LOCK 0°",
+                        if (isStationaryMode) "TAP START STATIONARY CAPTURE BELOW" else "TAP LOCK FRONT (0°) & START BELOW",
                         Color.parseColor("#3FB950")
                     )
                 }
@@ -2115,7 +2174,6 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Line 1: Turn / Orbit / Target Lock Status
         if (isMlGatingEnabled && !isTargetLocked) {
             setTextIfChanged(distIndicator, "TAP YOUR ASSET ON SCREEN TO LOCK TARGET", Color.parseColor("#58A6FF"))
         } else if (isStationaryMode && !step.isTopOverhead) {
@@ -2133,7 +2191,7 @@ class MainActivity : AppCompatActivity() {
                     setTextIfChanged(distIndicator, "SETTLING AFTER HAND CLEARED...", Color.parseColor("#E3B341"))
                 }
                 else -> {
-                    setTextIfChanged(distIndicator, "✓ ${step.id.uppercase(Locale.US)} READY — ALIGN TO GREEN LINE", Color.parseColor("#3FB950"))
+                    setTextIfChanged(distIndicator, "✓ ${step.id.uppercase(Locale.US)} READY (HANDS CLEAR)", Color.parseColor("#3FB950"))
                 }
             }
         } else {
@@ -2152,11 +2210,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Line 2: Upright Pitch/Roll or Overhead Bubble Level
         if (isPitchRollOk) {
             setTextIfChanged(
                 normalIndicator,
-                if (step.isTopOverhead) "✓ FLAT OVERHEAD (-90°)" else "✓ UPRIGHT & BASELINE LEVEL",
+                if (step.isTopOverhead) "✓ FLAT OVERHEAD (-90°)" else "✓ UPRIGHT & HORIZON LEVEL",
                 Color.parseColor("#3FB950")
             )
         } else if (step.isTopOverhead) {
@@ -2165,7 +2222,6 @@ class MainActivity : AppCompatActivity() {
             setTextIfChanged(normalIndicator, "LEVEL PHONE UPRIGHT (P:${livePitchDeg.roundToInt()}° R:${liveRollDeg.roundToInt()}°)", Color.parseColor("#E3B341"))
         }
 
-        // Line 3: Dual-Axis Fill + Focus + Stillness
         when {
             distState == DistanceState.TOO_CLOSE -> {
                 setTextIfChanged(centerIndicator, distHint, Color.parseColor("#F85149"))
@@ -2464,7 +2520,7 @@ class MainActivity : AppCompatActivity() {
             }
             val sv = ScrollView(this).apply { addView(tv) }
             AlertDialog.Builder(this)
-                .setTitle("CameraX + Tap-Lock + Baseline Diagnostics")
+                .setTitle("CameraX + Real-Time Tracking Diagnostics")
                 .setView(sv)
                 .setPositiveButton("OK", null)
                 .setNeutralButton("Clear") { _, _ -> debugLog.clear() }
@@ -2474,8 +2530,8 @@ class MainActivity : AppCompatActivity() {
 
     // =========================================================================
     // 60 FPS VISUAL GUIDANCE OVERLAY
-    // (Candidate Tap Targets, Tap-Locked Brackets, Sticky Horizontal Baseline,
-    //  MediaPipe Hand Skeleton, Fill Meter, Compass / Turn Ribbon, Horizon)
+    // (Candidate Tap Targets, Tap-Locked Brackets, Real-Time Hand Skeleton,
+    //  Fill Meter, Calipers, Compass / Turn Ribbon, Dual-Axis Horizon)
     // =========================================================================
     enum class BoxVisualState { SEARCHING, ADJUST, TOO_CLOSE, LOCKED }
     enum class DistanceState { SEARCHING, TOO_FAR, OPTIMAL, OPTICAL_FLOOR, TOO_CLOSE }
@@ -2504,7 +2560,6 @@ class MainActivity : AppCompatActivity() {
         private var sBoxState = BoxVisualState.SEARCHING
         private var sCandidateRects: List<RectF> = emptyList()
         private var sPendingTap: PointF? = null
-        private var sShowStickyBaseline = false
 
         private var sShowCalipers = false
         private var sCaliperFrac = 0.54f
@@ -2550,25 +2605,6 @@ class MainActivity : AppCompatActivity() {
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
-        }
-
-        private val baselineGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 12f
-            strokeCap = Paint.Cap.ROUND
-        }
-
-        private val baselineCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 4.8f
-            strokeCap = Paint.Cap.ROUND
-        }
-
-        private val baselineTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(200, 255, 255, 255)
-            style = Paint.Style.STROKE
-            strokeWidth = 2.4f
-            strokeCap = Paint.Cap.ROUND
         }
 
         private val handBonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2731,7 +2767,6 @@ class MainActivity : AppCompatActivity() {
             boxState: BoxVisualState,
             candidateRects: List<RectF>,
             pendingTap: PointF?,
-            showStickyBaseline: Boolean,
             showCalipers: Boolean,
             caliperFrac: Float,
             dominantFill: Float,
@@ -2770,7 +2805,6 @@ class MainActivity : AppCompatActivity() {
             sBoxState = boxState
             sCandidateRects = candidateRects
             sPendingTap = pendingTap?.let { PointF(it.x, it.y) }
-            sShowStickyBaseline = showStickyBaseline
             sShowCalipers = showCalipers
             sCaliperFrac = caliperFrac
             sDominantFill = dominantFill
@@ -2820,7 +2854,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Pending tap target ring if user tapped before ML Kit locked onto that region
             sPendingTap?.let { pt ->
                 reticlePaint.color = blueColor
                 reticlePaint.strokeWidth = 3.5f
@@ -2838,7 +2871,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 drawCornerBrackets(canvas, sBox, color)
 
-                // Small LOCKED badge at top-left corner of the bounding box
                 val lockLabel = "🔒 LOCKED"
                 val lockW = pillTextPaint.measureText(lockLabel) + 22f
                 val lockH = 32f
@@ -2863,20 +2895,15 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawCircle(bx, by, 8f, bubbleFillPaint)
             }
 
-            // 4. Clean IMU-Leveled Straight Horizontal Baseline Glued Below the Locked Bounding Box
-            if (sShowStickyBaseline) {
-                drawStickyHorizontalBaseline(canvas, w, h)
-            }
-
-            // 5. Live MediaPipe Hand Landmarks Skeleton
+            // 4. Real-Time MediaPipe Hand Landmarks Skeleton
             if (sStationaryMode && sHandLandmarks.isNotEmpty()) {
                 drawDetectedHands(canvas)
             }
 
-            // 6. Live Vertical Distance-Fill & Lens-Focus Meter (Left Edge)
+            // 5. Live Vertical Distance-Fill & Lens-Focus Meter (Left Edge)
             drawDistanceFillMeter(canvas, h, cy)
 
-            // 7. Top Guidance Bar: Stationary Status Ribbon (SPIN) or Compass Ribbon (ORBIT)
+            // 6. Top Guidance Bar: Stationary Status Ribbon (SPIN) or Compass Ribbon (ORBIT)
             if (sSessionLocked && !sTopMode) {
                 if (sStationaryMode) {
                     drawStationaryStatusRibbon(canvas, w, h)
@@ -2885,7 +2912,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 8. Gyro Stillness Ring
+            // 7. Gyro Stillness Ring
             val reticleR = 68f
             val shakeExtraR = (1f - sStillnessFrac) * 44f
             stillnessPaint.color = if (sStillOk) {
@@ -2895,7 +2922,7 @@ class MainActivity : AppCompatActivity() {
             }
             canvas.drawCircle(cx, cy, reticleR + shakeExtraR, stillnessPaint)
 
-            // 9. Center Bullseye + Dual-Axis Artificial Horizon (or 2D Top Bubble Level)
+            // 8. Center Bullseye + Dual-Axis Artificial Horizon (or 2D Top Bubble Level)
             reticlePaint.color = if (sAllReady) greenColor else Color.argb(155, 255, 255, 255)
             reticlePaint.strokeWidth = if (sAllReady) 4.5f else 3.0f
             canvas.drawCircle(cx, cy, reticleR, reticlePaint)
@@ -2933,7 +2960,7 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawLine(cx + hdx * innerGap, hy + hdy * innerGap, cx + hdx * outerEnd, hy + hdy * outerEnd, horizonPaint)
             }
 
-            // 10. 3-Second Anti-Blur Countdown Arc & Badge
+            // 9. 3-Second Anti-Blur Countdown Arc & Badge
             if (sCountdownSec > 0 || sDwellProgress > 0.01f) {
                 val arcR = reticleR + 11f
                 dwellArcRect.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
@@ -2955,62 +2982,6 @@ class MainActivity : AppCompatActivity() {
                 val ty = badgeRect.centerY() - (timerTextPaint.descent() + timerTextPaint.ascent()) * 0.5f
                 canvas.drawText("HOLD · $sCountdownSec", cx, ty, timerTextPaint)
             }
-        }
-
-        /**
-         * Draws a clean, dead-horizontal alignment ruler glued directly to the bottom edge of the
-         * locked ML Kit bounding box. Turns glowing green once the phone is IMU-level so you can
-         * square flat-sided assets flush against a guaranteed straight horizon line.
-         */
-        private fun drawStickyHorizontalBaseline(canvas: Canvas, screenW: Float, screenH: Float) {
-            val baseY = (sBox.bottom + 2f).coerceIn(screenH * 0.18f, screenH * 0.85f)
-            val lineLeft = (sBox.left - 28f).coerceAtLeast(94f)
-            val lineRight = (sBox.right + 28f).coerceAtMost(screenW - 20f)
-            if (lineRight - lineLeft < 48f) return
-
-            val lineColor = if (sLevelOk) greenColor else goldColor
-            baselineGlowPaint.color = Color.argb(85, Color.red(lineColor), Color.green(lineColor), Color.blue(lineColor))
-            baselineCorePaint.color = lineColor
-
-            // Main horizontal straight line + soft glow
-            canvas.drawLine(lineLeft, baseY, lineRight, baseY, baselineGlowPaint)
-            canvas.drawLine(lineLeft, baseY, lineRight, baseY, baselineCorePaint)
-
-            // End-caps
-            canvas.drawLine(lineLeft, baseY - 13f, lineLeft, baseY + 13f, baselineCorePaint)
-            canvas.drawLine(lineRight, baseY - 13f, lineRight, baseY + 13f, baselineCorePaint)
-
-            // Center alignment notch synced to locked box horizontal center
-            val boxCx = sBox.centerX().coerceIn(lineLeft + 16f, lineRight - 16f)
-            canvas.drawLine(boxCx, baseY - 11f, boxCx, baseY + 11f, baselineCorePaint)
-
-            // Graduation ruler ticks
-            val span = lineRight - lineLeft
-            val tickStep = (span / 6f).coerceAtLeast(28f)
-            var tx = lineLeft + tickStep
-            while (tx < lineRight - 12f) {
-                if (abs(tx - boxCx) > 14f) {
-                    canvas.drawLine(tx, baseY - 6f, tx, baseY + 6f, baselineTickPaint)
-                }
-                tx += tickStep
-            }
-
-            // Compact level-status pill cleanly below the baseline
-            val label = if (sLevelOk) "═ LEVEL BASELINE" else "LEVEL PHONE FOR STRAIGHT LINE"
-            val pillW = (pillTextPaint.measureText(label) + 26f).coerceAtLeast(164f)
-            val pillH = 34f
-            val pillCx = (lineLeft + lineRight) * 0.5f
-            val pillLeft = (pillCx - pillW * 0.5f).coerceIn(16f, screenW - pillW - 16f)
-            val pillTop = (baseY + 15f).coerceAtMost(screenH * 0.855f)
-            badgeRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
-
-            canvas.drawRoundRect(badgeRect, 11f, 11f, badgeBgPaint)
-            badgeBorderPaint.color = lineColor
-            canvas.drawRoundRect(badgeRect, 11f, 11f, badgeBorderPaint)
-
-            pillTextPaint.color = lineColor
-            val ty = badgeRect.centerY() - (pillTextPaint.descent() + pillTextPaint.ascent()) * 0.5f
-            canvas.drawText(label, badgeRect.centerX(), ty, pillTextPaint)
         }
 
         private fun drawDetectedHands(canvas: Canvas) {
